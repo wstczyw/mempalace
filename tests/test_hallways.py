@@ -1279,3 +1279,22 @@ def test_hallway_cpu_phase_yields_readers_after_snapshot(monkeypatch):
         with pytest.raises(ReachedReadHandoff):
             hallways_mod.compute_hallways_for_wing("wing_project", col=object(), min_count=1)
     assert reached == [True]
+
+
+def test_failed_save_keeps_the_original_records(tmp_path, monkeypatch):
+    # The hallways pass runs outside the palace lock: a save that dies midway must
+    # leave the stored records as they were (the SQLite store rolls the transaction back).
+    monkeypatch.setattr(hallways_mod, "_get_hallway_file", lambda config=None: str(tmp_path / "h.json"))
+    hallways_mod._save_hallways([{"id": "a"}])
+    before = hallways_mod._load_hallways()
+
+    class Boom:
+        def __iter__(self):
+            raise OSError("disk full")
+
+    import pytest
+
+    with pytest.raises(OSError):
+        hallways_mod._save_hallways(Boom())
+    assert before == [{"id": "a"}]
+    assert hallways_mod._load_hallways() == before
