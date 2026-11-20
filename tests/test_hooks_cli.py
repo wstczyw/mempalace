@@ -3546,3 +3546,14 @@ def test_project_wing_real_git_worktree(tmp_path):
     git("worktree", "add", "-q", "-b", "feature-x", str(wt))
     path = _write_transcript_with_cwd(tmp_path, str(wt))
     assert _project_wing(path) == "real_repo"
+
+
+def test_hook_log_lines_carry_date_and_rotate_past_5mb():
+    import re
+
+    log = hooks_cli_mod.STATE_DIR / "hook.log"
+    log.write_text("x" * 5_000_001, encoding="utf-8")
+    hooks_cli_mod._log("hello")
+    assert (hooks_cli_mod.STATE_DIR / "hook.log.1").stat().st_size == 5_000_001
+    [line] = log.read_text(encoding="utf-8").splitlines()
+    assert re.fullmatch(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] hello", line)
