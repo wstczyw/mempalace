@@ -982,6 +982,41 @@ def test_daemon_available_probe_stays_under_hook_budget(tmp_path, monkeypatch):
     assert elapsed < daemon.HOOK_PROBE_TIMEOUT + 0.2
 
 
+def test_daemon_available_retry_timeout_reaches_a_slow_live_daemon(monkeypatch):
+    """The hook's fast probe misses a daemon that answers late; the retry timeout catches it."""
+    from mempalace import daemon
+
+    seen = []
+
+    def fake_get_client_if_running(palace_path, *, health_timeout=5.0):
+        seen.append(health_timeout)
+        # a daemon that needs 0.4s to answer its health check
+        return object() if health_timeout >= 0.4 else None
+
+    monkeypatch.setattr(daemon, "get_client_if_running", fake_get_client_if_running)
+    fast = hooks_cli_mod._daemon_available()
+    patient = hooks_cli_mod._daemon_available(hooks_cli_mod._REQUIRE_PROBE_RETRY_SECS)
+
+    assert fast is False
+    assert patient is True
+    assert seen == [daemon.HOOK_PROBE_TIMEOUT, hooks_cli_mod._REQUIRE_PROBE_RETRY_SECS]
+
+
+def test_daemon_available_retry_is_instant_when_no_daemon(tmp_path, monkeypatch):
+    import time
+
+    from mempalace import daemon
+
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "daemon-state"))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", str(palace))
+    started = time.perf_counter()
+    available = hooks_cli_mod._daemon_available(hooks_cli_mod._REQUIRE_PROBE_RETRY_SECS)
+    assert available is False
+    assert time.perf_counter() - started < 0.5
+
+
 def test_save_diary_direct_daemon_opt_in_submits_job(tmp_path):
     transcript = tmp_path / "session.jsonl"
     palace_dir = tmp_path / "palace"
