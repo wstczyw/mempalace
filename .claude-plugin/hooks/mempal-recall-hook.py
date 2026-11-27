@@ -19,11 +19,17 @@ import re
 import sys
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 HUB = os.environ.get("MEMPALACE_RECALL_URL", "http://127.0.0.1:8765/mcp")
 BUDGET_SECONDS = float(os.environ.get("MEMPALACE_RECALL_TIMEOUT", "4"))
 LIMIT = 3
-CANDIDATES = int(os.environ.get("MEMPALACE_RECALL_CANDIDATES", "30"))
+CANDIDATES = int(os.environ.get("MEMPALACE_RECALL_CANDIDATES", "50"))
+# Gates before ranking (card 492). Native mempalace_search args: `since` (on filed_at) and
+# `max_distance`. Upstream gives no recommended cutoff; 0.65 is set from PC1's 11-27 spread
+# (top-30 similarity 0.63-0.77): it drops the weakest candidates, keeps the strong ones.
+MAX_AGE_DAYS = float(os.environ.get("MEMPALACE_RECALL_MAX_AGE_DAYS", "7"))
+MIN_SIMILARITY = float(os.environ.get("MEMPALACE_RECALL_MIN_SIMILARITY", "0.65"))
 OVERLAP_WEIGHT = (
     0.2  # rerank: similarity + weight * share of the question's terms found in the prose
 )
@@ -69,13 +75,26 @@ _ITEM_WRAPPER = re.compile(r'(?m)^- item \d+ "[^"\n]*": commented \(event \w+\):
 _SENTENCE_END = re.compile(r"(?<=[。？！?!；;])")
 
 
+def _fresh(hit: dict) -> bool:
+    """filed_at within MAX_AGE_DAYS; a missing or unparseable date counts as old."""
+    try:
+        t = datetime.fromisoformat(str(hit.get("filed_at") or hit.get("created_at")))
+    except ValueError:
+        return False
+    if t.tzinfo is None:
+        t = t.astimezone()  # no offset = local time, as the hub reads it
+    return t >= datetime.now(timezone.utc) - timedelta(days=MAX_AGE_DAYS)
+
+
 def _search(query: str, limit: int = LIMIT) -> list:
+    since = (datetime.now() - timedelta(days=MAX_AGE_DAYS)).isoformat(timespec="seconds")
+    args = {"query": query, "limit": limit, "since": since, "max_distance": 1 - MIN_SIMILARITY}
     body = json.dumps(
         {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "mempalace_search", "arguments": {"query": query, "limit": limit}},
+            "params": {"name": "mempalace_search", "arguments": args},
         }
     ).encode("utf-8")
     req = urllib.request.Request(
@@ -156,7 +175,7 @@ def _hits(prompt: str) -> list:
     for hit in _search(query, CANDIDATES):
         if not isinstance(hit, dict) or str(hit.get("room") or "") == "diary":
             continue
-        if str(hit.get("wing") or "") in EXCLUDED_WINGS:
+        if str(hit.get("wing") or "") in EXCLUDED_WINGS or not _fresh(hit):
             continue
         raw = str(hit.get("text") or hit.get("content") or hit.get("document") or "")
         # Drop sentences that only repeat the question being asked.
