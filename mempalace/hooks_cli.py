@@ -1792,6 +1792,27 @@ def _save_diary_direct(
     return {"drawers_filed": 0, "messages_folded": 0}
 
 
+def _transcript_skip_rule(path: Path, config) -> Optional[str]:
+    """The ``hooks.transcript_skip_*`` rule that excludes this transcript, else ``None``.
+
+    Only gates future ingests; drawers already filed are never touched. A bad regex
+    is ignored (fail open: the transcript is mined as before). Patterns match the
+    ``_cwd_from_jsonl`` form of the cwd (forward slashes, Orca workspace collapsed to
+    ``<home>/orca/workspaces/<repo>``).
+    """
+    if config.hook_transcript_skip_subagents and "/subagents/" in path.as_posix():
+        return "hooks.transcript_skip_subagents"
+    patterns = config.hook_transcript_skip_cwd
+    cwd = _cwd_from_jsonl(str(path)) if patterns else None
+    for pattern in patterns if cwd else ():
+        try:
+            if re.search(pattern, cwd):
+                return f"hooks.transcript_skip_cwd {pattern!r}"
+        except re.error:
+            _log(f"WARNING: invalid hooks.transcript_skip_cwd regex ignored: {pattern!r}")
+    return None
+
+
 def _ingest_transcript(transcript_path: str):
     """Mine a Claude Code session transcript into the palace as a conversation."""
     path = _validate_transcript_path(transcript_path)
@@ -1804,8 +1825,16 @@ def _ingest_transcript(transcript_path: str):
         return
 
     try:
-        MempalaceConfig()  # validate config loads
+        config = MempalaceConfig()  # validate config loads
     except Exception:
+        return
+    try:
+        skip_rule = _transcript_skip_rule(path, config)
+    except Exception as exc:  # fail open: a broken skip rule must not stop mining
+        _log(f"WARNING: transcript skip rule evaluation failed, mining anyway: {exc!r}")
+        skip_rule = None
+    if skip_rule:
+        _log(f"Transcript ingest skipped by config: {path.name} ({skip_rule})")
         return
 
     routing = _current_hook_write_routing()
