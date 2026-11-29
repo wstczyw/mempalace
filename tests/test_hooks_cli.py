@@ -3347,14 +3347,19 @@ def test_project_wing_names_numbered_orca_bots_from_bot_json(tmp_path):
     bots = tmp_path / ".orca" / "bots"
     for d, name in (("bot", "资金系统"), ("bot-2", "数据库分析"), ("shift", "运维工具")):
         (bots / d).mkdir(parents=True)
-        (bots / d / "bot.json").write_text(json.dumps({"name": name}, ensure_ascii=False), encoding="utf-8")
+        (bots / d / "bot.json").write_text(
+            json.dumps({"name": name}, ensure_ascii=False), encoding="utf-8"
+        )
     (bots / "bot-3").mkdir()  # no bot.json: keep the directory name
     wing = lambda d: _project_wing(_write_transcript_with_cwd(tmp_path, (bots / d).as_posix()))  # noqa: E731
     assert wing("bot") == "资金系统"
     assert wing("bot-2") == "数据库分析"
     assert wing("bot-3") == "bot_3"
     assert wing("shift") == "shift"  # only bot and bot-<n> are renamed
-    assert _project_wing(_write_transcript_with_cwd(tmp_path, (bots / "bot-2" / "memory").as_posix())) == "数据库分析"
+    assert (
+        _project_wing(_write_transcript_with_cwd(tmp_path, (bots / "bot-2" / "memory").as_posix()))
+        == "数据库分析"
+    )
 
 
 def test_project_wing_home_directory_sessions_go_to_the_workstation(tmp_path, monkeypatch):
@@ -3659,3 +3664,95 @@ def test_hook_log_lines_carry_date_and_rotate_past_5mb():
     assert (hooks_cli_mod.STATE_DIR / "hook.log.1").stat().st_size == 5_000_001
     [line] = log.read_text(encoding="utf-8").splitlines()
     assert re.fullmatch(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] hello", line)
+
+
+def _ingest_with_hooks_config(tmp_path, monkeypatch, hooks, cwd, subdir=None):
+    """Run _ingest_transcript with ``hooks`` in config.json; return (spawned cmds, log lines)."""
+    from mempalace import hooks_cli
+    from mempalace.config import MempalaceConfig
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"hooks": hooks} if hooks is not None else {}), encoding="utf-8"
+    )
+    path = Path(_write_transcript_with_cwd(tmp_path, cwd))
+    if subdir:
+        moved = path.parent / subdir / "agent-1.jsonl"
+        moved.parent.mkdir(parents=True)
+        moved.write_text(path.read_text(encoding="utf-8") + "x" * 200, encoding="utf-8")
+        path = moved
+    else:
+        path.write_text(path.read_text(encoding="utf-8") + "x" * 200, encoding="utf-8")
+    monkeypatch.setattr(hooks_cli, "_validate_transcript_path", lambda p: Path(p))
+    monkeypatch.setattr(
+        hooks_cli, "MempalaceConfig", lambda: MempalaceConfig(config_dir=str(cfg_dir))
+    )
+
+    class Routing:
+        blocked = False
+        use_daemon = False
+
+    monkeypatch.setattr(hooks_cli, "_current_hook_write_routing", lambda: Routing())
+    spawned, logs = [], []
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", lambda cmd: spawned.append(cmd))
+    monkeypatch.setattr(hooks_cli, "_log", logs.append)
+    hooks_cli._ingest_transcript(str(path))
+    return spawned, logs
+
+
+_SKIP_ORCA = {"transcript_skip_cwd": ["(?i)/orca/workspaces/"]}
+
+
+@pytest.mark.parametrize(
+    "cwd",
+    ["C:/Users/wstcz/orca/workspaces/hermes/eel", "D:/orca/workspaces/hermes/shag"],
+)
+def test_transcript_skip_cwd_skips_orca_workspaces(tmp_path, monkeypatch, cwd):
+    spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_ORCA, cwd)
+    assert spawned == []
+    assert any(
+        ln.startswith("Transcript ingest skipped by config: s.jsonl (hooks.transcript_skip_cwd")
+        for ln in logs
+    )
+
+
+@pytest.mark.parametrize("cwd", ["C:/Users/wstcz/.orca/bots/shift", "D:/hermes"])
+def test_transcript_skip_cwd_keeps_bots_and_main_repo(tmp_path, monkeypatch, cwd):
+    spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_ORCA, cwd)
+    assert len(spawned) == 1
+    assert not any("skipped by config" in ln for ln in logs)
+
+
+@pytest.mark.parametrize("hooks", [None, {}, {"auto_save": True}, {"transcript_skip_cwd": []}])
+def test_transcript_skip_keys_absent_mines_as_before(tmp_path, monkeypatch, hooks):
+    spawned, _ = _ingest_with_hooks_config(
+        tmp_path, monkeypatch, hooks, "C:/Users/wstcz/orca/workspaces/hermes/eel"
+    )
+    assert len(spawned) == 1
+
+
+def test_transcript_skip_subagents_and_bad_regex(tmp_path, monkeypatch):
+    spawned, logs = _ingest_with_hooks_config(
+        tmp_path, monkeypatch, {"transcript_skip_subagents": True}, "D:/hermes", subdir="subagents"
+    )
+    assert spawned == [] and any("(hooks.transcript_skip_subagents)" in ln for ln in logs)
+    # off by default / not literally true: still mined
+    spawned, _ = _ingest_with_hooks_config(
+        tmp_path / "b",
+        monkeypatch,
+        {"transcript_skip_subagents": "yes"},
+        "D:/hermes",
+        subdir="subagents",
+    )
+    assert len(spawned) == 1
+    # a malformed regex fails open (mined) and is logged
+    (tmp_path / "c").mkdir()
+    spawned, logs = _ingest_with_hooks_config(
+        tmp_path / "c", monkeypatch, {"transcript_skip_cwd": ["("]}, "D:/hermes"
+    )
+    assert len(spawned) == 1 and any("invalid hooks.transcript_skip_cwd regex" in ln for ln in logs)
+    # a non-dict hooks value breaks rule evaluation: mined anyway, failure logged
+    (tmp_path / "d").mkdir()
+    spawned, logs = _ingest_with_hooks_config(tmp_path / "d", monkeypatch, "oops", "D:/hermes")
+    assert len(spawned) == 1 and any("skip rule evaluation failed" in ln for ln in logs)
