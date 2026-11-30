@@ -895,7 +895,7 @@ def _compute_hallways_for_wing_safe(wing, collection, drawers_filed, config=None
         # Read-only DB scan + one atomic JSON write (tens of seconds on a big wing):
         # hosts that serialize the mine release their lock here, like embedding.
         with embedding_section():
-            compute_hallways_for_wing(wing, col=collection, config=config)
+            compute_hallways_for_wing(wing, col=collection, config=config, return_records=False)
     except Exception as exc:
         print(f"  (hallways skipped: {exc})")
 
