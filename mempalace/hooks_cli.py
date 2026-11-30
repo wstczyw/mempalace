@@ -1438,8 +1438,11 @@ def _write_pending_diary(records: list[dict]) -> None:
     os.replace(tmp, path)
 
 
-def _append_pending_diary(record: dict) -> None:
-    """Durably queue one diary payload. An existing idempotency key is kept once."""
+def _append_pending_diary(record: dict) -> bool:
+    """Durably queue one diary payload. An existing idempotency key is kept once.
+
+    Returns True when the record is on disk (new or already there).
+    """
 
     key = record.get("idempotency_key")
     path = _pending_diary_path()
@@ -1452,13 +1455,15 @@ def _append_pending_diary(record: dict) -> None:
                     handle.write(_pending_diary_line(record))
                     handle.flush()
                     os.fsync(handle.fileno())
-                return
+                return True
             if isinstance(key, str) and any(item.get("idempotency_key") == key for item in current):
-                return
+                return True
             current.append(record)
             _write_pending_diary(current)
+            return True
     except Exception as exc:
         _log(f"Pending diary persist failed: {exc}")
+        return False
 
 
 def _drop_confirmed_pending(confirmed: set[str]) -> None:
@@ -1725,18 +1730,6 @@ def _save_diary_direct(
         _log("No recent messages to save")
         return {"drawers_filed": 0, "messages_folded": 0}
 
-    routing = _current_hook_write_routing()
-    if routing.blocked:
-        _log_hook_write_blocked(routing, "diary checkpoint")
-        return {
-            "drawers_filed": 0,
-            "messages_folded": 0,
-            "routing_blocked": True,
-            "routing_message": routing.notice,
-        }
-
-    themes = _extract_themes(messages)
-
     # Build a compressed diary entry from recent conversation
     now = datetime.now()
     topics = "|".join(m[:80] for m in messages[-10:])
@@ -1751,6 +1744,27 @@ def _save_diary_direct(
         "wing": wing,
     }
     pending_record = _pending_diary_record(session_id, payload)
+
+    routing = _current_hook_write_routing()
+    if routing.blocked:
+        blocked = {
+            "drawers_filed": 0,
+            "messages_folded": 0,
+            "routing_blocked": True,
+            "routing_message": routing.notice,
+        }
+        if routing.error is None:
+            # `require` and the daemon missed the probe and its retry. Park the entry
+            # in the pending queue (no direct write, nothing dropped); the next
+            # daemon checkpoint replays it under the same idempotency key.
+            if _append_pending_diary(pending_record):
+                _log("Diary checkpoint parked in pending_diary.jsonl: daemon unavailable")
+                blocked["pending_queued"] = True
+        else:
+            _log_hook_write_blocked(routing, "diary checkpoint")
+        return blocked
+
+    themes = _extract_themes(messages)
 
     try:
         if routing.use_daemon:
@@ -2249,6 +2263,24 @@ def hook_stop(data: dict, harness: str):
         with _hook_write_routing_context() as routing:
             if routing.blocked:
                 _log_hook_write_blocked(routing, "stop-hook checkpoint")
+                if routing.error is None and transcript_path:
+                    # Daemon down under `require`: queue the checkpoint instead of
+                    # dropping it. Queued means durable, so advance the marker or
+                    # every Stop of the outage would queue another one.
+                    parked = _save_diary_direct(
+                        transcript_path,
+                        session_id,
+                        wing=_project_wing(transcript_path),
+                        toast=False,
+                        agent_name=_diary_agent_for_harness(harness),
+                        exchange_count=exchange_count,
+                        hook_event="stop",
+                    )
+                    if parked.get("pending_queued"):
+                        try:
+                            last_save_file.write_text(str(exchange_count), encoding="utf-8")
+                        except OSError:
+                            pass
                 _output(_blocked_hook_output(routing))
                 return
 
@@ -2445,6 +2477,16 @@ def hook_session_end(data: dict, harness: str):
         with _hook_write_routing_context() as routing:
             if routing.blocked:
                 _log_hook_write_blocked(routing, "session-end flush")
+                if routing.error is None and valid_transcript:
+                    # Daemon down under `require`: queue the checkpoint, don't drop it.
+                    _save_diary_direct(
+                        valid_transcript,
+                        session_id,
+                        wing=_project_wing(valid_transcript),
+                        toast=False,
+                        agent_name=_diary_agent_for_harness(harness),
+                        hook_event="session-end",
+                    )
                 _output(_blocked_hook_output(routing))
                 return
 

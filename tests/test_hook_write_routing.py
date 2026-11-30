@@ -336,6 +336,8 @@ def test_require_unavailable_blocks_every_direct_hook_write_path(
 
     assert result["drawers_filed"] == 0
     assert result["routing_blocked"] is True
+    assert result["pending_queued"] is True  # parked in pending_diary.jsonl, not dropped
+    assert (tmp_path / "pending_diary.jsonl").is_file()
 
 
 def test_daemon_submission_failure_never_falls_back_to_direct():
@@ -402,7 +404,7 @@ def test_session_start_warns_when_required_daemon_unavailable(
     assert "no direct ChromaDB fallback" in output["systemMessage"]
 
 
-def test_stop_require_unavailable_warns_and_does_not_advance_marker(
+def test_stop_require_unavailable_parks_checkpoint_and_skips_ingest(
     tmp_path,
 ):
     config = _HookConfig(WriteRoutingPolicy.REQUIRE)
@@ -425,6 +427,7 @@ def test_stop_require_unavailable_warns_and_does_not_advance_marker(
         ),
         patch(
             "mempalace.hooks_cli._save_diary_direct",
+            return_value={"drawers_filed": 0, "pending_queued": True},
         ) as diary,
         patch(
             "mempalace.hooks_cli._ingest_transcript",
@@ -445,11 +448,14 @@ def test_stop_require_unavailable_warns_and_does_not_advance_marker(
             )
         )
 
-    diary.assert_not_called()
+    # The checkpoint is parked in the pending queue, not dropped; ingest stays blocked.
+    diary.assert_called_once()
+    assert diary.call_args.kwargs["hook_event"] == "stop"
     ingest.assert_not_called()
     auto_ingest.assert_not_called()
 
-    assert not (tmp_path / "s1_last_save").exists()
+    # Parked means durable, so the marker advances (no re-queue on every Stop).
+    assert (tmp_path / "s1_last_save").read_text(encoding="utf-8") == str(hooks_cli.SAVE_INTERVAL)
     assert "systemMessage" in output
     assert "require" in output["systemMessage"]
 
@@ -495,7 +501,7 @@ def test_precompact_require_unavailable_skips_all_writes(
     assert "systemMessage" in output
 
 
-def test_session_end_require_unavailable_skips_all_writes_and_cleans_marker(
+def test_session_end_require_unavailable_parks_checkpoint_and_cleans_marker(
     tmp_path,
 ):
     config = _HookConfig(WriteRoutingPolicy.REQUIRE)
@@ -540,7 +546,8 @@ def test_session_end_require_unavailable_skips_all_writes_and_cleans_marker(
             )
         )
 
-    diary.assert_not_called()
+    diary.assert_called_once()
+    assert diary.call_args.kwargs["hook_event"] == "session-end"
     ingest.assert_not_called()
     auto_ingest.assert_not_called()
 
