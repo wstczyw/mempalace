@@ -84,6 +84,12 @@ def _lock_defer_backoff_seconds() -> float:
 LOCK_DEFER_BACKOFF_SECONDS = _lock_defer_backoff_seconds()
 MAX_BODY_BYTES = 1 << 20  # 1 MiB cap on request bodies (auth-gated DoS guard)
 SHUTDOWN_DRAIN_SECONDS = 10.0
+# Millisecond jobs a hub-proxy daemon also runs on a second lane, so they do
+# not wait out a long forwarded mine on the main worker. The Hub serializes
+# them against that mine with its request lock, which the mine yields between
+# steps and around embedding. A direct-writer daemon has no such lock, so it
+# keeps one worker.
+FAST_LANE_KINDS = ("diary_write",)
 # Terminal jobs are kept for diagnostics then pruned so the queue DB (which
 # holds verbatim payloads) doesn't grow without bound across a long-lived
 # daemon. Override via env for operators who want a longer/shorter window.
@@ -401,7 +407,9 @@ class QueueStore:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return self._row_to_job(row)
 
-    def claim_next(self, *, exclude: set[str] | None = None) -> Job | None:
+    def claim_next(
+        self, *, exclude: set[str] | None = None, kinds: tuple[str, ...] | None = None
+    ) -> Job | None:
         # Atomic across processes: the UPDATE only fires if the row is still
         # 'queued'. If two daemon processes SELECT the same row, the first to
         # UPDATE it flips state to 'running' (rowcount=1); the second's UPDATE
@@ -432,19 +440,23 @@ class QueueStore:
         # one would outlive its cause -- reporting a lock refusal for a job that
         # later crashed, and leaking into recover_running's dead-letter (which
         # COALESCEs it) in place of ``MaxAttemptsExceeded``.
+        #
+        # ``kinds`` limits the claim to those job kinds (the fast lane).
         exclude = exclude or set()
+        kinds = tuple(kinds or ())
+        kind_filter = f"AND kind IN ({', '.join('?' * len(kinds))})" if kinds else ""
         with self._lock, self._connect() as conn:
             # Only the ids: the rows being skipped are here to be discarded, and
             # jobs carry verbatim payloads, so selecting * would materialise a
             # cooling job's user content just to read its id past it.
             candidates = conn.execute(
-                """
+                f"""
                 SELECT id FROM jobs
-                WHERE state = 'queued'
+                WHERE state = 'queued' {kind_filter}
                 ORDER BY priority DESC, created_at ASC
                 LIMIT ?
                 """,
-                (len(exclude) + 1,),
+                (*kinds, len(exclude) + 1),
             ).fetchall()
             job_id = next((r["id"] for r in candidates if r["id"] not in exclude), None)
             if job_id is None:
@@ -718,9 +730,13 @@ class DaemonRuntime:
         self.worker_wake = threading.Event()
         self.active_job_id: str | None = None
         self.worker_thread: threading.Thread | None = None
+        # Hub-proxy only: the lane that runs FAST_LANE_KINDS during a long job.
+        self.fast_job_id: str | None = None
+        self.fast_worker_thread: threading.Thread | None = None
         # job_id -> monotonic deadline before which a lock-refused job is not
-        # re-claimed. Worker-owned; only _worker_loop touches it.
+        # re-claimed. Shared by both worker lanes, so guarded by _deferred_lock.
         self._deferred_until: dict[str, float] = {}
+        self._deferred_lock = threading.Lock()
 
     def start_worker(self) -> threading.Thread:
         self.store.recover_running()
@@ -736,6 +752,14 @@ class DaemonRuntime:
         )
         self.worker_thread = thread
         thread.start()
+        if self.hub_proxy is not None:
+            self.fast_worker_thread = threading.Thread(
+                target=self._worker_loop,
+                kwargs={"kinds": FAST_LANE_KINDS},
+                name="mempalace-daemon-fast-worker",
+                daemon=True,
+            )
+            self.fast_worker_thread.start()
         return thread
 
     def worker_alive(self) -> bool:
@@ -769,17 +793,19 @@ class DaemonRuntime:
         holding back and cannot grow without bound.
         """
         now = time.monotonic()
-        self._deferred_until = {
-            job_id: until for job_id, until in self._deferred_until.items() if until > now
-        }
-        return set(self._deferred_until)
+        with self._deferred_lock:
+            self._deferred_until = {
+                job_id: until for job_id, until in self._deferred_until.items() if until > now
+            }
+            return set(self._deferred_until)
 
-    def _worker_loop(self) -> None:
+    def _worker_loop(self, kinds: tuple[str, ...] | None = None) -> None:
         from .service import execute_job
 
+        active_attr = "fast_job_id" if kinds else "active_job_id"
         while not self.shutdown_event.is_set():
             try:
-                job = self.store.claim_next(exclude=self._cooling_job_ids())
+                job = self.store.claim_next(exclude=self._cooling_job_ids(), kinds=kinds)
             except Exception:  # noqa: BLE001 - sqlite/disk errors must not kill the worker
                 self.shutdown_event.wait(1.0)
                 continue
@@ -787,7 +813,7 @@ class DaemonRuntime:
                 self.worker_wake.wait(0.5)
                 self.worker_wake.clear()
                 continue
-            self.active_job_id = job.id
+            setattr(self, active_attr, job.id)
             try:
                 payload = dict(job.payload)
                 # Override, never trust the client: an authenticated request for
@@ -820,14 +846,15 @@ class DaemonRuntime:
                         },
                     )
                     # Cool the job off in the map instead of sleeping here. This
-                    # is the only worker, and the holder may outlive any wait we
+                    # lane is the only one for its kinds, and the holder may outlive any wait we
                     # could pick -- it keeps the lock until its write finishes,
                     # and that write can be a long mine. Blocking would stall
                     # every unrelated job behind a lock that has nothing to do
                     # with them, and a job merely queued behind this one would
                     # never be claimed, so it would never get the refusal marker
                     # its caller waits on, and that caller would hang.
-                    self._deferred_until[job.id] = time.monotonic() + LOCK_DEFER_BACKOFF_SECONDS
+                    with self._deferred_lock:
+                        self._deferred_until[job.id] = time.monotonic() + LOCK_DEFER_BACKOFF_SECONDS
                     continue
                 state = "succeeded" if ok else "failed"
                 error = None if ok else {"message": result.get("error", "job failed")}
@@ -845,7 +872,7 @@ class DaemonRuntime:
                     error={"error_class": type(exc).__name__, "message": str(exc)},
                 )
             finally:
-                self.active_job_id = None
+                setattr(self, active_attr, None)
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:
@@ -1083,6 +1110,9 @@ def run_server(palace_path: str, *, backend: str | None = None, port: int = 0) -
                         "backend": runtime.backend,
                         "execution_mode": "hub_proxy" if runtime.hub_proxy else "direct_writer",
                         "active_job_id": runtime.active_job_id,
+                        "fast_lane_alive": bool(
+                            runtime.fast_worker_thread and runtime.fast_worker_thread.is_alive()
+                        ),
                         "counts": runtime.store.counts(),
                     },
                 )
@@ -1206,17 +1236,18 @@ def _drain_and_cleanup(
     content). Finally restore the env vars run_server mutated.
     """
     runtime.shutdown_event.set()
-    worker = runtime.worker_thread
-    if worker is not None:
-        worker.join(timeout=SHUTDOWN_DRAIN_SECONDS)
-    active = runtime.active_job_id
-    if active:
-        runtime._safe_finish(
-            active,
-            state="cancelled",
-            result={"success": False, "exit_code": 1},
-            error={"message": "cancelled by daemon shutdown"},
-        )
+    deadline = time.monotonic() + SHUTDOWN_DRAIN_SECONDS
+    for worker in (runtime.worker_thread, runtime.fast_worker_thread):
+        if worker is not None:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    for active in (runtime.active_job_id, runtime.fast_job_id):
+        if active:
+            runtime._safe_finish(
+                active,
+                state="cancelled",
+                result={"success": False, "exit_code": 1},
+                error={"message": "cancelled by daemon shutdown"},
+            )
     for stale in (endpoint_path(palace_path), pid_path(palace_path)):
         try:
             stale.unlink()
