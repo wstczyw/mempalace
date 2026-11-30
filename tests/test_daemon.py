@@ -134,6 +134,8 @@ def test_daemon_http_lifecycle_executes_job(tmp_path, monkeypatch):
     health = client.health()
     assert health["ok"] is True
     assert health["palace_path"] == daemon.canonical_palace_path(str(palace))
+    # Direct writer: no Hub lock to serialize a second lane against.
+    assert health["fast_lane_alive"] is False
 
     job = client.submit("mine", {"source": "src"}, dedupe_key="job")
     finished = client.wait(job["id"], timeout=5)
@@ -211,6 +213,50 @@ def test_daemon_uses_live_hub_as_the_only_writer(tmp_path, monkeypatch):
         assert forwarded[1][2]["source"] == "source"
     finally:
         _stop_server(client, thread, holders)
+
+
+def test_hub_proxy_diary_write_does_not_wait_behind_a_running_mine(tmp_path, monkeypatch):
+    """A long forwarded mine must not hold a diary write in the queue (card 793)."""
+    proxy = daemon.HubJobProxy(base_url="http://127.0.0.1:8765", token="private", pid=1234)
+    mine_started = threading.Event()
+    release_mine = threading.Event()
+
+    def forward(target, kind, payload):
+        if kind == "mine":
+            mine_started.set()
+            release_mine.wait(30)
+        return {"success": True, "exit_code": 0}
+
+    monkeypatch.setattr(daemon, "_discover_hub_job_proxy", lambda palace_path: proxy)
+    monkeypatch.setattr(daemon, "_forward_job_to_hub", forward)
+    client, thread, palace, holders = _start_server(
+        tmp_path, monkeypatch, lambda kind, payload: {"success": True, "exit_code": 0}
+    )
+    try:
+        assert client.health()["fast_lane_alive"] is True
+        mine = client.submit("mine", {"source": "long"})
+        assert mine_started.wait(5)
+        diary = client.submit("diary_write", {"entry": "exact"}, priority=10)
+        assert client.wait(diary["id"], timeout=5)["state"] == "succeeded"
+        assert client.get_job(mine["id"])["state"] == "running"
+        release_mine.set()
+        assert client.wait(mine["id"], timeout=5)["state"] == "succeeded"
+    finally:
+        release_mine.set()
+        _stop_server(client, thread, holders)
+
+
+def test_claim_next_kinds_only_claims_those_kinds(tmp_path, monkeypatch):
+    monkeypatch.setenv(daemon.STATE_ROOT_ENV, str(tmp_path / "state"))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    store = daemon.QueueStore(daemon.queue_path(str(palace)))
+    store.enqueue("mine", {"source": "a"}, priority=10)
+    diary = store.enqueue("diary_write", {"entry": "x"})
+
+    assert store.claim_next(kinds=daemon.FAST_LANE_KINDS).id == diary.id
+    assert store.claim_next(kinds=daemon.FAST_LANE_KINDS) is None
+    assert store.claim_next().kind == "mine"
 
 
 def test_submit_job_uses_client_and_waits(monkeypatch, tmp_path):
