@@ -70,6 +70,57 @@ _VECTOR_JOURNAL_KEEP = 10000
 _VECTOR_HEADROOM = 8192
 # Rows per fetchmany() block when streaming a full vector load.
 _LOAD_CHUNK_ROWS = 4096
+# The cached matrix is int8 with one scale per dimension (a quarter of float32);
+# a query ranks it approximately, then reranks the best rows on their float32
+# vectors read back from SQLite. MEMPALACE_SQLITE_EXACT_CACHE=fp32 keeps the
+# float32 matrix and ranks it directly.
+_RERANK_MIN = 50
+_INT8_MARGIN = 1.25
+
+
+def _int8_cache_enabled() -> bool:
+    return os.environ.get("MEMPALACE_SQLITE_EXACT_CACHE", "").strip().lower() != "fp32"
+
+
+def _int8_scale(mat: np.ndarray) -> np.ndarray:
+    """Per-dimension scale: 127 covers the largest |value| of each dimension plus a margin."""
+    peak = np.zeros(mat.shape[1], dtype=np.float32)
+    for start in range(0, mat.shape[0], _LOAD_CHUNK_ROWS):
+        chunk = np.abs(mat[start : start + _LOAD_CHUNK_ROWS])
+        np.maximum(peak, np.nan_to_num(chunk.max(axis=0), posinf=0.0), out=peak)
+    # The margin lets rows patched in later fit without a reload (see _apply_vector_delta).
+    scale = peak * np.float32(_INT8_MARGIN / 127)
+    scale[~(scale > 0) | ~np.isfinite(scale)] = 1.0
+    return scale
+
+
+def _quantize(rows: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, bool]:
+    """(int8 rows, whether every value fit the scale without clipping)."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        q = np.nan_to_num(np.rint(rows / scale), nan=0.0, posinf=255.0, neginf=-255.0)
+    fits = bool(np.all(np.abs(q) <= 127))
+    return np.clip(q, -127, 127).astype(np.int8), fits
+
+
+def _approx_cosine_distances(
+    mat: np.ndarray, query: np.ndarray, norms: np.ndarray, scale: np.ndarray
+) -> np.ndarray:
+    """1 - cos against the int8 matrix, dequantized one block at a time."""
+    q = np.asarray(query, dtype=np.float32)
+    qs = q * scale
+    dots = np.empty(mat.shape[0], dtype=np.float32)
+    # Casting into one reused buffer is ~2.5x faster than a fresh astype() per block.
+    buffer = np.empty((min(1024, mat.shape[0]), mat.shape[1]), dtype=np.float32)
+    for start in range(0, mat.shape[0], len(buffer)):
+        block = mat[start : start + len(buffer)]
+        view = buffer[: len(block)]
+        np.copyto(view, block, casting="unsafe")
+        np.dot(view, qs, out=dots[start : start + len(block)])
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        denom = norms * np.float32(np.linalg.norm(q))
+        cos = np.zeros(dots.shape, dtype=np.float32)
+        np.divide(dots, denom, out=cos, where=denom > 0)
+    return np.nan_to_num(1.0 - cos, nan=1.0)
 
 
 def _bump_write_generation(executor) -> None:
@@ -102,7 +153,7 @@ def _grow_rows(mat: np.ndarray, norms: np.ndarray, extra: int, dim: int):
     grown, grown_norms = room(mat, n + extra), room(norms, n + extra)
     if grown is not None and grown_norms is not None:
         return grown, grown_norms
-    buffer = np.empty((n + extra + _VECTOR_HEADROOM, dim), dtype=np.float32)
+    buffer = np.empty((n + extra + _VECTOR_HEADROOM, dim), dtype=mat.dtype)
     buffer[:n] = mat
     norm_buffer = np.empty(n + extra + _VECTOR_HEADROOM, dtype=np.float32)
     norm_buffer[:n] = norms
@@ -538,12 +589,15 @@ class _SQLiteExactHandle:
         self.closed = False
         self.retired = False
         self.lifetime = None
-        # collection_id -> (ids, float32 matrix, mini-metadata). Filled lazily
+        # collection_id -> (ids, matrix, norms, mini-metadata, int8 scale or None
+        # for a float32 matrix). Filled lazily
         # by query() so a long-lived hub does not re-read every embedding blob
         # on the next search. Mini-metadata is wing/room/source_file for
         # ``_vector_stamp`` = (data_version, write_generation) the cache matches;
         # a commit moves it and ``_sync_vector_cache`` patches or drops the cache.
-        self._vector_cache: dict[int, tuple[list[str], np.ndarray, np.ndarray, list[dict]]] = {}
+        self._vector_cache: dict[
+            int, tuple[list[str], np.ndarray, np.ndarray, list[dict], Optional[np.ndarray]]
+        ] = {}
         self._vector_stamp: Optional[tuple[int, Optional[int]]] = None
         # Ids named by the write in progress; None = the write did not say.
         self._write_touched: Optional[set[str]] = None
@@ -1167,7 +1221,7 @@ class SQLiteExactCollection(BaseCollection):
             collection_id = self._collection_id(cur)
             expected_dim = self._collection_dimension(cur, collection_id)
 
-            ids, mat, norms = self._rank_vectors(
+            ids, mat, norms, scale = self._rank_vectors(
                 cur, collection_id, where=where, where_document=where_document
             )
 
@@ -1191,7 +1245,14 @@ class SQLiteExactCollection(BaseCollection):
                         f"sqlite_exact collection {self._collection_name!r} expects "
                         f"embedding dimension {int(mat.shape[1])}, got {int(q.size)}"
                     )
-                dist = _cosine_distances(mat, q, norms)
+                if scale is None:
+                    rows, vecs = None, mat
+                    dist = _cosine_distances(mat, q, norms)
+                else:
+                    rows, vecs = self._rerank_candidates(
+                        cur, collection_id, ids, mat, norms, scale, q, n_results
+                    )
+                    dist = _cosine_distances(vecs, q)
                 k = min(n_results, int(dist.size))
                 if k < int(dist.size):
                     # Preserve the old stable row-order tie break, including
@@ -1203,7 +1264,8 @@ class SQLiteExactCollection(BaseCollection):
                     order = selected[np.argsort(dist[selected], kind="mergesort")]
                 else:
                     order = np.argsort(dist, kind="mergesort")
-                top_ids = [ids[int(i)] for i in order]
+                picked = order if rows is None else rows[order]
+                top_ids = [ids[int(i)] for i in picked]
                 docs_by_id: dict[str, str] = {}
                 metas_by_id: dict[str, dict] = {}
                 if spec.documents or spec.metadatas:
@@ -1217,7 +1279,7 @@ class SQLiteExactCollection(BaseCollection):
                 )
                 outer_dists.append([float(dist[i]) for i in order] if spec.distances else [])
                 if spec.embeddings:
-                    outer_embeds.append([mat[int(i)].astype(float).tolist() for i in order])
+                    outer_embeds.append([vecs[int(i)].astype(float).tolist() for i in order])
 
             if snapshot != self._index_version(cur):
                 raise _SnapshotChanged()
@@ -1237,8 +1299,8 @@ class SQLiteExactCollection(BaseCollection):
         *,
         where,
         where_document,
-    ) -> tuple[list[str], np.ndarray, np.ndarray]:
-        """Load (ids, embedding matrix, norms) for exact cosine ranking.
+    ) -> tuple[list[str], np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        """Load (ids, embedding matrix, norms, int8 scale or None) for cosine ranking.
 
         The full embedding matrix and precomputed norms are cached on the
         handle after the first scan so later searches — filtered or not —
@@ -1254,16 +1316,16 @@ class SQLiteExactCollection(BaseCollection):
         self._sync_vector_cache(cur)
         cached = self._handle._vector_cache.get(collection_id)
         if cached is None:
-            cached = self._load_all_vectors(cur, collection_id, expected)
+            cached = self._load_cache_entry(cur, collection_id, expected)
             self._handle._vector_cache[collection_id] = cached
             self._handle._vector_cache_names[collection_id] = self._collection_name
             if self._backend is not None:
                 self._backend._start_vector_warmer()
-        ids, mat, norms, metas = cached
+        ids, mat, norms, metas, scale = cached
         if not where and not where_document:
-            return ids, mat, norms
+            return ids, mat, norms, scale
         if mat.size == 0:
-            return ids, mat, norms
+            return ids, mat, norms, scale
         if where_document or not _where_uses_only_cached_keys(where):
             wanted = {
                 row["id"] for row in self._rows(cur, where=where, where_document=where_document)
@@ -1274,11 +1336,42 @@ class SQLiteExactCollection(BaseCollection):
         if not keep:
             return (
                 [],
-                empty if mat.size == 0 else np.zeros((0, mat.shape[1]), dtype=np.float32),
+                empty if mat.size == 0 else np.zeros((0, mat.shape[1]), dtype=mat.dtype),
                 empty_norms,
+                scale,
             )
         idx = np.array(keep, dtype=np.intp)
-        return [ids[i] for i in keep], mat[idx], norms[idx]
+        return [ids[i] for i in keep], mat[idx], norms[idx], scale
+
+    def _rerank_candidates(self, cur, collection_id, ids, mat, norms, scale, q, n_results):
+        """Best rows by the int8 matrix, with their float32 vectors read from SQLite.
+
+        Returns (cache row indices in row order, float32 matrix of those rows);
+        rows gone from the database since the cache was synced are dropped.
+        """
+        approx = _approx_cosine_distances(mat, q, norms, scale)
+        take = min(int(approx.size), max(_RERANK_MIN, 2 * n_results))
+        if take < approx.size:
+            rows = np.sort(np.argpartition(approx, take - 1)[:take])
+        else:
+            rows = np.arange(approx.size)
+        wanted = [ids[int(i)] for i in rows]
+        exact: dict[str, np.ndarray] = {}
+        for start in range(0, len(wanted), 900):
+            chunk = wanted[start : start + 900]
+            marks = ",".join("?" for _ in chunk)
+            for doc_id, blob in cur.execute(
+                f"SELECT id, embedding FROM documents WHERE collection_id = ? AND id IN ({marks})",
+                (collection_id, *chunk),
+            ):
+                vec = _decode_array(blob)
+                if vec is not None and vec.size == mat.shape[1]:
+                    exact[doc_id] = vec
+        rows = np.array([i for i in rows.tolist() if ids[i] in exact], dtype=np.intp)
+        vecs = np.empty((len(rows), mat.shape[1]), dtype=np.float32)
+        for j, i in enumerate(rows.tolist()):
+            vecs[j] = exact[ids[i]]
+        return rows, vecs
 
     def _vector_stamp(self, cur) -> tuple[int, Optional[int]]:
         """(data_version, write_generation); generation is None if it would not hold still."""
@@ -1333,13 +1426,17 @@ class SQLiteExactCollection(BaseCollection):
         here copies it unless the headroom left by the last load is used up.
         Callers hold the handle lock, so no search is reading the arrays.
         """
-        ids, mat, norms, metas = self._handle._vector_cache[collection_id]
+        ids, mat, norms, metas, scale = self._handle._vector_cache[collection_id]
         expected = self._collection_dimension(cur, collection_id)
         ids_new, mat_new, norms_new, metas_new = self._load_all_vectors(
             cur, collection_id, expected, only_ids=sorted(changed)
         )
         if mat.size and mat_new.size and mat.shape[1] != mat_new.shape[1]:
             return False
+        if scale is not None:
+            mat_new, fits = _quantize(mat_new, scale)
+            if not fits:  # a clipped row would rank wrongly; reload with a new scale
+                return False
         position = {doc_id: i for i, doc_id in enumerate(ids)}
         found = set(ids_new)
         # Gone rows (also rows whose vector no longer fits): the last row moves into the
@@ -1365,8 +1462,21 @@ class SQLiteExactCollection(BaseCollection):
             mat[n + offset], norms[n + offset] = mat_new[j], norms_new[j]
             ids.append(ids_new[j])
             metas.append(metas_new[j])
-        self._handle._vector_cache[collection_id] = (ids, mat, norms, metas)
+        self._handle._vector_cache[collection_id] = (ids, mat, norms, metas, scale)
         return True
+
+    def _load_cache_entry(self, cur, collection_id: int, expected: Optional[int]):
+        """Full load for the vector cache: int8 + per-dimension scale unless fp32 is asked for."""
+        ids, mat, norms, metas = self._load_all_vectors(cur, collection_id, expected)
+        if not _int8_cache_enabled() or mat.size == 0:
+            return ids, mat, norms, metas, None
+        scale = _int8_scale(mat)
+        # Same spare rows as the float32 load, so own-write patches append in place.
+        packed = np.empty((len(ids) + _VECTOR_HEADROOM, mat.shape[1]), dtype=np.int8)
+        for start in range(0, len(ids), _LOAD_CHUNK_ROWS):
+            stop = min(len(ids), start + _LOAD_CHUNK_ROWS)
+            packed[start:stop] = _quantize(mat[start:stop], scale)[0]
+        return ids, packed[: len(ids)], norms, metas, scale
 
     def _load_all_vectors(
         self,
@@ -2073,7 +2183,7 @@ class SQLiteExactBackend(BaseBackend):
                     if collection_id not in handle._vector_cache:
                         coll = SQLiteExactCollection(handle, name, self)
                         expected = coll._collection_dimension(cur, collection_id)
-                        handle._vector_cache[collection_id] = coll._load_all_vectors(
+                        handle._vector_cache[collection_id] = coll._load_cache_entry(
                             cur, collection_id, expected
                         )
 
