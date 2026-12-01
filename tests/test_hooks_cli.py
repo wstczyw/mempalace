@@ -3717,6 +3717,16 @@ def test_transcript_skip_cwd_skips_orca_workspaces(tmp_path, monkeypatch, cwd):
     )
 
 
+def test_transcript_skip_cwd_matches_raw_cwd_of_a_linked_worktree(tmp_path, monkeypatch):
+    # The folded cwd of a linked worktree is its main checkout, which the
+    # pattern does not name; the raw cwd still does, so the transcript is skipped.
+    common = _make_main_repo(tmp_path / "src" / "repo")
+    wt = _add_linked_worktree(common, tmp_path / "orca" / "workspaces" / "repo" / "eel", "eel")
+    spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_ORCA, str(wt))
+    assert spawned == []
+    assert any("hooks.transcript_skip_cwd" in ln for ln in logs)
+
+
 @pytest.mark.parametrize("cwd", ["C:/Users/wstcz/.orca/bots/shift", "D:/hermes"])
 def test_transcript_skip_cwd_keeps_bots_and_main_repo(tmp_path, monkeypatch, cwd):
     spawned, logs = _ingest_with_hooks_config(tmp_path, monkeypatch, _SKIP_ORCA, cwd)
