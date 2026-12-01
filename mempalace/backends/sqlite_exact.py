@@ -68,6 +68,8 @@ _VECTOR_DELTA_MAX = 20000
 _VECTOR_JOURNAL_KEEP = 10000
 # Spare rows allocated behind a freshly loaded matrix (~25 MB at 768 dims).
 _VECTOR_HEADROOM = 8192
+# Rows per fetchmany() block when streaming a full vector load.
+_LOAD_CHUNK_ROWS = 4096
 # Collections with fewer rows than this skip the shared FTS table (see _lexical_search_fts).
 _FTS_MIN_ROWS = 20000
 
@@ -107,6 +109,16 @@ def _grow_rows(mat: np.ndarray, norms: np.ndarray, extra: int, dim: int):
     norm_buffer = np.empty(n + extra + _VECTOR_HEADROOM, dtype=np.float32)
     norm_buffer[:n] = norms
     return buffer[: n + extra], norm_buffer[: n + extra]
+
+
+def _grow_buffers(buffer: np.ndarray, norm_buffer: np.ndarray, n: int):
+    """Enlarge a streaming-load buffer that ran out of rows (concurrent inserts)."""
+    cap = n + _VECTOR_HEADROOM
+    grown = np.empty((cap, buffer.shape[1]), dtype=np.float32)
+    grown[:n] = buffer[:n]
+    norms = np.empty(cap, dtype=np.float32)
+    norms[:n] = norm_buffer[:n]
+    return grown, norms
 
 
 def _json_dumps(obj: Any) -> str:
@@ -1373,54 +1385,76 @@ class SQLiteExactCollection(BaseCollection):
             FROM documents
             WHERE collection_id = ?
             """
+        # Stream into a preallocated matrix: never hold the full ``rows`` list and a
+        # second ``vecs`` list next to the matrix (a transient ~3x the matrix size).
         if only_ids is None:
-            rows = cur.execute(select + "ORDER BY rowid", (collection_id,)).fetchall()
+            total = cur.execute(
+                "SELECT COUNT(*) FROM documents WHERE collection_id = ?", (collection_id,)
+            ).fetchone()[0]
+            # A full load leaves spare rows behind the matrix so later patches append
+            # in place; see ``_grow_rows``.
+            spare = _VECTOR_HEADROOM
+
+            def batches():
+                stream = cur.execute(select + "ORDER BY rowid", (collection_id,))
+                while chunk := stream.fetchmany(_LOAD_CHUNK_ROWS):
+                    yield chunk
+
         else:
-            rows = []
-            for start in range(0, len(only_ids), 900):
-                chunk = only_ids[start : start + 900]
-                marks = ",".join("?" for _ in chunk)
-                # No ORDER BY rowid: with it SQLite scans the whole collection (1.5 s hot)
-                # via idx_documents_collection instead of seeking the primary key.
-                rows += cur.execute(
-                    select + f"AND id IN ({marks})", (collection_id, *chunk)
-                ).fetchall()
+            total, spare = len(only_ids), 0
+
+            def batches():
+                for start in range(0, len(only_ids), 900):
+                    chunk = only_ids[start : start + 900]
+                    marks = ",".join("?" for _ in chunk)
+                    # No ORDER BY rowid: with it SQLite scans the whole collection (1.5 s hot)
+                    # via idx_documents_collection instead of seeking the primary key.
+                    yield cur.execute(
+                        select + f"AND id IN ({marks})", (collection_id, *chunk)
+                    ).fetchall()
+
         ids: list[str] = []
-        vecs: list[np.ndarray] = []
         metas: list[dict] = []
-        for doc_id, blob, wing, room, source_file in rows:
-            vec = _decode_array(blob)
-            if vec is None:
-                continue
-            if expected is not None and vec.size != expected:
-                continue
-            ids.append(doc_id)
-            vecs.append(vec)
-            meta = {}
-            if wing is not None:
-                meta["wing"] = decode_value(wing)
-            if room is not None:
-                meta["room"] = decode_value(room)
-            if source_file is not None:
-                meta["source_file"] = decode_value(source_file)
-            metas.append(meta)
-        if not vecs:
+        buffer: Optional[np.ndarray] = None
+        norm_buffer: Optional[np.ndarray] = None
+        normed = 0
+        for batch in batches():
+            for doc_id, blob, wing, room, source_file in batch:
+                vec = _decode_array(blob)
+                if vec is None:
+                    continue
+                if expected is not None and vec.size != expected:
+                    continue
+                n = len(ids)
+                if buffer is None:
+                    buffer = np.empty((total + spare, vec.size), dtype=np.float32)
+                    norm_buffer = np.empty(total + spare, dtype=np.float32)
+                elif n == len(buffer):  # rows were added after COUNT(*)
+                    buffer, norm_buffer = _grow_buffers(buffer, norm_buffer, n)
+                if vec.size != buffer.shape[1]:
+                    raise ValueError("all input arrays must have same shape")
+                buffer[n] = vec
+                ids.append(doc_id)
+                meta = {}
+                if wing is not None:
+                    meta["wing"] = decode_value(wing)
+                if room is not None:
+                    meta["room"] = decode_value(room)
+                if source_file is not None:
+                    meta["source_file"] = decode_value(source_file)
+                metas.append(meta)
+            if buffer is not None and len(ids) > normed:
+                # Per chunk: a whole-matrix np.linalg.norm allocates a matrix-sized temporary.
+                norm_buffer[normed : len(ids)] = np.linalg.norm(buffer[normed : len(ids)], axis=1)
+                normed = len(ids)
+        if buffer is None:
             return (
                 ids,
                 np.zeros((0, expected or 0), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
                 metas,
             )
-        # A full load leaves spare rows behind the matrix so later patches append
-        # in place; see ``_grow_rows``.
-        spare = _VECTOR_HEADROOM if only_ids is None else 0
-        buffer = np.empty((len(vecs) + spare, vecs[0].size), dtype=np.float32)
-        mat = buffer[: len(vecs)]
-        np.stack(vecs, out=mat)
-        norm_buffer = np.empty(len(vecs) + spare, dtype=np.float32)
-        norms = norm_buffer[: len(vecs)]
-        norms[:] = np.linalg.norm(mat, axis=1)
-        return ids, mat, norms, metas
+        return ids, buffer[: len(ids)], norm_buffer[: len(ids)], metas
 
     def _hydrate(self, cur, collection_id: int, ids: list[str], spec) -> tuple[dict, dict]:
         docs: dict[str, str] = {}
