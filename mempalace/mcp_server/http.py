@@ -737,6 +737,26 @@ def _http_reconnect_refused_during_mine(request):
     }
 
 
+_STATUS_WARM_LOCK = threading.Lock()
+
+
+def _status_taxonomy_prewarm():
+    """Run status's slow wing/room count before taking the request lock.
+
+    The count uses its own read-only connection, so it needs no lock. Held
+    inside the read side it kept a queued writer waiting, and the
+    writer-preferring lock then queued every later read behind it. The
+    locked status call finds the result cached. One warm-up at a time: a
+    second status waits here, outside the lock, and hits the cache.
+    """
+    try:
+        if _selected_backend_name() in {"sqlite_exact", "rust_exact"}:
+            with _STATUS_WARM_LOCK:
+                _sqlite_taxonomy()
+    except Exception:
+        logger.debug("status taxonomy prewarm failed", exc_info=True)
+
+
 def _http_dispatch(request):
     """Dispatch one JSON-RPC request with the transport's locking policy.
 
@@ -757,6 +777,8 @@ def _http_dispatch(request):
         return handle_request(request)
     if tool_name in _HTTP_LOCK_FREE_TOOLS:
         return handle_request(request)
+    if tool_name == "mempalace_status":
+        _status_taxonomy_prewarm()
     if _tool_capabilities.classify_tool(tool_name) == "read":
         release_mode = _embedding_release_mode(tool_name, request, "read")
         if release_mode:
