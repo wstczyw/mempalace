@@ -157,6 +157,7 @@ def test_status_count_does_not_queue_search_behind_a_writer(server, monkeypatch)
     t3.start()
     for t in (t1, t2, t3):
         t.join(10)
+    print("latency", lat)
     assert lat["search"] < 0.5, lat
     assert lat["write"] < 0.5, lat
 
