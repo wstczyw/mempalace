@@ -411,6 +411,84 @@ def _cosine_distances(
     return 1.0 - cos
 
 
+# Registry rows (convo miner, ``_reg_`` ids) and sentinels (format miner,
+# ``sentinel_`` ids) are the only bookkeeping rows; ids.py and format_miner.py
+# are their only writers. Each prefix is an id range: the next string above
+# ``_reg_`` / ``sentinel_`` is the same text ending one byte higher.
+_BOOKKEEPING_ID_RANGES = (("_reg_", "_reg`"), ("sentinel_", "sentinel`"))
+
+
+def _locus_counts_minus_bookkeeping(conn, collection_id):
+    """Wing/room tally from the locus index alone, bookkeeping rows subtracted.
+
+    ``GROUP BY wing, room`` is a covering-index scan. The old filter read
+    ``metadata_json`` of every row (twice). The few bookkeeping rows are found
+    by id range on the primary key and taken off their own group.
+    """
+    counts: dict[tuple, int] = {}
+    for wing, room, n in conn.execute(
+        "SELECT wing, room, COUNT(*) FROM documents WHERE collection_id = ? GROUP BY 1, 2",
+        (collection_id,),
+    ):
+        counts[(wing, room)] = int(n)
+    for lo, hi in _BOOKKEEPING_ID_RANGES:
+        for wing, room in conn.execute(
+            "SELECT wing, room FROM documents WHERE collection_id = ? AND id >= ? AND id < ?",
+            (collection_id, lo, hi),
+        ):
+            counts[(wing, room)] -= 1
+    wing_rooms: dict[str, dict[str, int]] = {}
+    total = 0
+    for (wing, room), n in counts.items():
+        if n <= 0:
+            continue
+        wkey = "?" if wing is None else str(decode_value(wing))
+        rkey = "?" if room is None else str(decode_value(room))
+        dest = wing_rooms.setdefault(wkey, {})
+        dest[rkey] = dest.get(rkey, 0) + n
+        total += n
+    return total, wing_rooms
+
+
+_DATA_VERSION_CONNS: dict[str, tuple] = {}
+_DATA_VERSION_LOCK = threading.Lock()
+
+
+def sqlite_data_version(palace_path: str):
+    """Change stamp for the palace file, or ``None`` when it cannot be read.
+
+    ``PRAGMA data_version`` moves whenever another connection commits, WAL
+    included, which a file stat misses. It is per connection, so one
+    read-only connection per palace stays open; the stamp also carries that
+    connection's serial and the file's inode so a reopen or a swapped file
+    never reads as unchanged.
+    """
+    db_path = os.path.join(palace_path, _DB_FILENAME)
+    try:
+        ino = os.stat(db_path).st_ino
+        with _DATA_VERSION_LOCK:
+            entry = _DATA_VERSION_CONNS.get(palace_path)
+            if entry is None or entry[1] != ino:
+                if entry is not None:
+                    entry[0].close()
+                conn = sqlite3.connect(
+                    Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False
+                )
+                conn.execute("PRAGMA busy_timeout=2000")
+                entry = (conn, ino, time.monotonic_ns())
+                _DATA_VERSION_CONNS[palace_path] = entry
+            return entry[2], entry[1], entry[0].execute("PRAGMA data_version").fetchone()[0]
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def close_data_version_connections() -> None:
+    with _DATA_VERSION_LOCK:
+        for conn, _, _ in _DATA_VERSION_CONNS.values():
+            conn.close()
+        _DATA_VERSION_CONNS.clear()
+
+
 def sqlite_wing_room_counts(
     palace_path: str, collection_name: str
 ) -> Optional[tuple[int, dict[str, dict[str, int]]]]:
@@ -435,6 +513,9 @@ def sqlite_wing_room_counts(
             if row is None:
                 return None
             collection_id = int(row[0])
+            locus = _documents_has_locus_columns(conn)
+            if locus:
+                return _locus_counts_minus_bookkeeping(conn, collection_id)
             # Registry rows and sentinels track sources; they are not drawers.
             not_bookkeeping = (
                 "COALESCE(json_extract(metadata_json, '$.ingest_mode'), '') != 'registry'"
@@ -447,9 +528,8 @@ def sqlite_wing_room_counts(
             ).fetchone()
             total = int(total_row[0]) if total_row and total_row[0] is not None else 0
             wing_rooms: dict[str, dict[str, int]] = {}
-            locus = _documents_has_locus_columns(conn)
-            wing_expr = "wing" if locus else "json_extract(metadata_json, '$.wing')"
-            room_expr = "room" if locus else "json_extract(metadata_json, '$.room')"
+            wing_expr = "json_extract(metadata_json, '$.wing')"
+            room_expr = "json_extract(metadata_json, '$.room')"
             for wing, room, n in conn.execute(
                 f"""
                 SELECT {wing_expr}, {room_expr}, COUNT(*)

@@ -700,9 +700,18 @@ def _palace_db_fingerprint():
     can retain WAL mode. Its commits can change only the WAL until a
     checkpoint, so both files must participate in overview invalidation.
     Exclude shm: readers can restamp it without changing stored records.
-    ``None`` for other backends (sqlite_exact writes through a WAL, so the main
-    file's stat would miss commits) and when either required stat fails.
+    sqlite_exact/rust_exact write through a WAL a file stat misses, so they
+    use ``PRAGMA data_version`` (see ``sqlite_data_version``). ``None`` for other
+    backends and when either required stat fails.
     """
+    try:
+        exact = _selected_backend_name() in {"sqlite_exact", "rust_exact"}
+    except Exception:
+        exact = False
+    if exact:
+        from ..backends.sqlite_exact import sqlite_data_version
+
+        return sqlite_data_version(_config.palace_path)
     if not _is_chroma_backend():
         return None
     db_path = os.path.join(_config.palace_path, "chroma.sqlite3")
