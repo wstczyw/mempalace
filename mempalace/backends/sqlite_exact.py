@@ -373,17 +373,23 @@ def _locus_counts_minus_bookkeeping(conn, collection_id):
     by id range on the primary key and taken off their own group.
     """
     counts: dict[tuple, int] = {}
-    for wing, room, n in conn.execute(
-        "SELECT wing, room, COUNT(*) FROM documents WHERE collection_id = ? GROUP BY 1, 2",
-        (collection_id,),
-    ):
-        counts[(wing, room)] = int(n)
-    for lo, hi in _BOOKKEEPING_ID_RANGES:
-        for wing, room in conn.execute(
-            "SELECT wing, room FROM documents WHERE collection_id = ? AND id >= ? AND id < ?",
-            (collection_id, lo, hi),
+    # One read snapshot: a miner committing a registry row between the two
+    # reads would otherwise be subtracted from a group never counted.
+    conn.execute("BEGIN")
+    try:
+        for wing, room, n in conn.execute(
+            "SELECT wing, room, COUNT(*) FROM documents WHERE collection_id = ? GROUP BY 1, 2",
+            (collection_id,),
         ):
-            counts[(wing, room)] -= 1
+            counts[(wing, room)] = int(n)
+        for lo, hi in _BOOKKEEPING_ID_RANGES:
+            for wing, room in conn.execute(
+                "SELECT wing, room FROM documents WHERE collection_id = ? AND id >= ? AND id < ?",
+                (collection_id, lo, hi),
+            ):
+                counts[(wing, room)] = counts.get((wing, room), 0) - 1
+    finally:
+        conn.execute("ROLLBACK")
     wing_rooms: dict[str, dict[str, int]] = {}
     total = 0
     for (wing, room), n in counts.items():
@@ -410,14 +416,20 @@ def sqlite_data_version(palace_path: str):
     connection's serial and the file's inode so a reopen or a swapped file
     never reads as unchanged.
     """
+    palace_path = os.path.realpath(palace_path)
     db_path = os.path.join(palace_path, _DB_FILENAME)
     try:
-        ino = os.stat(db_path).st_ino
+        try:
+            ino = os.stat(db_path).st_ino
+        except OSError:
+            _drop_data_version_connection(palace_path)  # release the handle of a deleted file
+            return None
         with _DATA_VERSION_LOCK:
             entry = _DATA_VERSION_CONNS.get(palace_path)
             if entry is None or entry[1] != ino:
                 if entry is not None:
-                    entry[0].close()
+                    with contextlib.suppress(sqlite3.Error):
+                        entry[0].close()
                 conn = sqlite3.connect(
                     Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False
                 )
@@ -429,11 +441,18 @@ def sqlite_data_version(palace_path: str):
         return None
 
 
-def close_data_version_connections() -> None:
+def _drop_data_version_connection(palace_path: str) -> None:
     with _DATA_VERSION_LOCK:
-        for conn, _, _ in _DATA_VERSION_CONNS.values():
-            conn.close()
-        _DATA_VERSION_CONNS.clear()
+        entry = _DATA_VERSION_CONNS.pop(palace_path, None)
+    if entry is not None:
+        with contextlib.suppress(sqlite3.Error):
+            entry[0].close()
+
+
+def close_data_version_connections() -> None:
+    """Close every cached connection (tests, shutdown, a palace swap)."""
+    for path in list(_DATA_VERSION_CONNS):
+        _drop_data_version_connection(path)
 
 
 def sqlite_wing_room_counts(
