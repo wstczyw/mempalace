@@ -159,3 +159,15 @@ def test_status_count_does_not_queue_search_behind_a_writer(server, monkeypatch)
         t.join(10)
     assert lat["search"] < 0.5, lat
     assert lat["write"] < 0.5, lat
+
+
+def test_data_version_releases_the_connection_when_the_file_is_gone(synth, monkeypatch):
+    assert sqlite_exact.sqlite_data_version(synth) is not None
+    assert sqlite_exact._DATA_VERSION_CONNS
+
+    def gone(_path):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(sqlite_exact.os, "stat", gone)
+    assert sqlite_exact.sqlite_data_version(synth) is None
+    assert not sqlite_exact._DATA_VERSION_CONNS
