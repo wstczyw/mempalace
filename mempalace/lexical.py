@@ -3,6 +3,7 @@
 Kept dependency-free so importing it costs nothing on the wake-up path.
 """
 
+import functools
 import math
 import re
 
@@ -66,6 +67,25 @@ def tokenize(text, stop_words: frozenset = frozenset()) -> list:
     return tokens
 
 
+# bm25_scores() tokenizes every candidate document on every call; the closet boost does that for the
+# same ~1.4k closet documents on every search (about 90 ms of a 280 ms search, all regex work).
+# Remembering the tokens of recently scored documents makes a repeat call a dictionary lookup.
+# Bounded by entry count and per-document size, so memory stays within a few MB.
+_TOKEN_CACHE_ENTRIES = 4096
+_TOKEN_CACHE_MAX_CHARS = 8192
+
+
+@functools.lru_cache(maxsize=_TOKEN_CACHE_ENTRIES)
+def _tokenize_cached(text: str, stop_words: frozenset) -> tuple:
+    return tuple(tokenize(text, stop_words))
+
+
+def _document_tokens(text, stop_words: frozenset):
+    if text and len(text) <= _TOKEN_CACHE_MAX_CHARS:
+        return _tokenize_cached(text, stop_words)
+    return tokenize(text, stop_words)
+
+
 def bm25_scores(
     query: str,
     documents: list,
@@ -84,7 +104,7 @@ def bm25_scores(
     if not query_terms or n_docs == 0:
         return [0.0] * n_docs
 
-    tokenized = [tokenize(d, stop_words) for d in documents]
+    tokenized = [_document_tokens(d, stop_words) for d in documents]
     doc_lens = [len(toks) for toks in tokenized]
     if not any(doc_lens):
         return [0.0] * n_docs
