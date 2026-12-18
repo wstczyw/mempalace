@@ -88,7 +88,7 @@ from pathlib import Path  # noqa: E402
 from typing import Optional  # noqa: E402
 from urllib.parse import urlparse  # noqa: E402
 
-from chromadb.errors import NotFoundError as _ChromaNotFoundError  # noqa: E402
+from .._chroma_errors import not_found_errors as _chroma_not_found_errors  # noqa: E402
 
 from .. import (  # noqa: E402
     paths,
