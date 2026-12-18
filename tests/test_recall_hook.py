@@ -1,12 +1,14 @@
 """Hermes-local UserPromptSubmit recall hook: prose filter, query cleanup, rerank."""
 
 import importlib.util
+from datetime import datetime, timezone
 from pathlib import Path
 
 _HOOK = Path(__file__).resolve().parents[1] / ".claude-plugin" / "hooks" / "mempal-recall-hook.py"
 _spec = importlib.util.spec_from_file_location("mempal_recall_hook", _HOOK)
 hook = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hook)
+_NOW = datetime.now(timezone.utc).isoformat()
 
 
 def test_prose_drops_tool_output_chrome_and_code():
@@ -43,8 +45,8 @@ def test_hits_skip_diary_echo_and_duplicates(monkeypatch):
     results = [
         {"room": "diary", "similarity": 0.99, "text": "CHECKPOINT:2026-11-23|session:x|recent:..."},
         {"room": "technical", "similarity": 0.95, "text": "> 钉钉叫醒要不要改回原生事件？"},
-        {"room": "technical", "similarity": 0.80, "text": answer},
-        {"room": "technical", "similarity": 0.79, "text": answer},
+        {"room": "technical", "filed_at": _NOW, "similarity": 0.80, "text": answer},
+        {"room": "technical", "filed_at": _NOW, "similarity": 0.79, "text": answer},
     ]
     monkeypatch.setattr(hook, "_search", lambda query, limit=3: results)
     hits = hook._hits("钉钉叫醒要不要改回原生事件？")
@@ -55,7 +57,7 @@ def test_hits_skip_excluded_people_wing(monkeypatch):
     kept = "结论：先查名册再派工，这条规矩在 operating-model 里有原文，照做即可，不用另问。"
     results = [
         {"wing": "people", "room": "general", "similarity": 0.99, "text": "同事视角卡的正文，" * 6},
-        {"wing": "hermes", "room": "technical", "similarity": 0.70, "text": kept},
+        {"wing": "hermes", "room": "technical", "filed_at": _NOW, "similarity": 0.70, "text": kept},
     ]
     monkeypatch.setattr(hook, "_search", lambda query, limit=3: results)
     hits = hook._hits("上次怎么派工的？")
