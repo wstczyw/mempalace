@@ -113,3 +113,20 @@ def test_rows_with_the_same_locus_share_one_meta_dict(tmp_path):
     col.query(query_embeddings=[[0.1] * DIM], n_results=1)
     metas = next(iter(col._handle._vector_cache.values()))[3]
     assert len({id(m) for m in metas}) == 3  # w0, w1, w2
+
+
+def test_mmap_dir_keeps_the_int8_matrix_in_a_file_and_stays_exact(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMPALACE_SQLITE_EXACT_MMAP_DIR", str(tmp_path / "maps"))
+    backend, col = _open(tmp_path / "palace")
+    X = _fill(col)
+    rng = np.random.default_rng(5)
+    q = X[3] + rng.normal(0, 0.3, DIM).astype(np.float32)
+    res = col.query(query_embeddings=[q.tolist()], n_results=10)
+    assert res.ids[0] == _expected(X, q, 10)
+    mat = _cached_matrix(col)
+    assert isinstance(mat.base, np.memmap) or isinstance(mat, np.memmap)
+    assert list((tmp_path / "maps").glob("mp_int8_*.bin"))
+    # An own write patches the mapped matrix in place and is found.
+    new = rng.normal(size=DIM).astype(np.float32)
+    col.add(ids=["new"], documents=["new doc"], metadatas=[{"wing": "w0"}], embeddings=[new.tolist()])
+    assert col.query(query_embeddings=[new.tolist()], n_results=1).ids[0] == ["new"]

@@ -78,6 +78,36 @@ _RERANK_MIN = 50
 _INT8_MARGIN = 1.25
 
 
+# MEMPALACE_SQLITE_EXACT_MMAP_DIR=<dir>: keep the int8 matrix in a file under <dir> mapped into
+# the process instead of private heap memory. The OS page cache serves it, so the process's
+# private bytes drop by the matrix size (~265 MB at 720k x 384) while scans read the same pages.
+_MMAP_DIR_ENV = "MEMPALACE_SQLITE_EXACT_MMAP_DIR"
+_MMAP_PREFIX = "mp_int8_"
+
+
+def _map_int8(packed: np.ndarray) -> np.ndarray:
+    """``packed`` moved into a file under MEMPALACE_SQLITE_EXACT_MMAP_DIR and mapped (else unchanged).
+
+    Filling a fresh ``np.memmap`` row block by row block took ~5x longer than filling heap
+    memory on Windows (53 s vs 11 s for 720k rows), so the matrix is built in heap and written
+    out in one pass; the heap copy is released when the caller drops ``packed``.
+    """
+    directory = os.environ.get(_MMAP_DIR_ENV, "").strip()
+    if not directory:
+        return packed
+    try:
+        os.makedirs(directory, exist_ok=True)
+        for stale in Path(directory).glob(_MMAP_PREFIX + "*.bin"):
+            with contextlib.suppress(OSError):  # still mapped by a live process: leave it
+                stale.unlink()
+        path = os.path.join(directory, f"{_MMAP_PREFIX}{os.getpid()}_{time.time_ns()}.bin")
+        packed.tofile(path)
+        return np.memmap(path, dtype=np.int8, mode="r+", shape=packed.shape)
+    except OSError:
+        logger.warning("sqlite_exact: int8 memmap unavailable; using heap memory", exc_info=True)
+        return packed
+
+
 def _int8_cache_enabled() -> bool:
     return os.environ.get("MEMPALACE_SQLITE_EXACT_CACHE", "").strip().lower() != "fp32"
 
@@ -1579,6 +1609,8 @@ class SQLiteExactCollection(BaseCollection):
         for start in range(0, len(ids), _LOAD_CHUNK_ROWS):
             stop = min(len(ids), start + _LOAD_CHUNK_ROWS)
             packed[start:stop] = _quantize(mat[start:stop], scale)[0]
+        del mat  # the float32 matrix is no longer needed; free it before mapping the int8 copy
+        packed = _map_int8(packed)
         return ids, packed[: len(ids)], norms, metas, scale
 
     def _load_all_vectors(
