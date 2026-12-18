@@ -78,6 +78,36 @@ _RERANK_MIN = 50
 _INT8_MARGIN = 1.25
 
 
+# MEMPALACE_SQLITE_EXACT_MMAP_DIR=<dir>: keep the int8 matrix in a file under <dir> mapped into
+# the process instead of private heap memory. The OS page cache serves it, so the process's
+# private bytes drop by the matrix size (~265 MB at 720k x 384) while scans read the same pages.
+_MMAP_DIR_ENV = "MEMPALACE_SQLITE_EXACT_MMAP_DIR"
+_MMAP_PREFIX = "mp_int8_"
+
+
+def _map_int8(packed: np.ndarray) -> np.ndarray:
+    """``packed`` moved into a file under MEMPALACE_SQLITE_EXACT_MMAP_DIR and mapped (else unchanged).
+
+    Filling a fresh ``np.memmap`` row block by row block took ~5x longer than filling heap
+    memory on Windows (53 s vs 11 s for 720k rows), so the matrix is built in heap and written
+    out in one pass; the heap copy is released when the caller drops ``packed``.
+    """
+    directory = os.environ.get(_MMAP_DIR_ENV, "").strip()
+    if not directory:
+        return packed
+    try:
+        os.makedirs(directory, exist_ok=True)
+        for stale in Path(directory).glob(_MMAP_PREFIX + "*.bin"):
+            with contextlib.suppress(OSError):  # still mapped by a live process: leave it
+                stale.unlink()
+        path = os.path.join(directory, f"{_MMAP_PREFIX}{os.getpid()}_{time.time_ns()}.bin")
+        packed.tofile(path)
+        return np.memmap(path, dtype=np.int8, mode="r+", shape=packed.shape)
+    except OSError:
+        logger.warning("sqlite_exact: int8 memmap unavailable; using heap memory", exc_info=True)
+        return packed
+
+
 def _int8_cache_enabled() -> bool:
     return os.environ.get("MEMPALACE_SQLITE_EXACT_CACHE", "").strip().lower() != "fp32"
 
@@ -1579,6 +1609,8 @@ class SQLiteExactCollection(BaseCollection):
         for start in range(0, len(ids), _LOAD_CHUNK_ROWS):
             stop = min(len(ids), start + _LOAD_CHUNK_ROWS)
             packed[start:stop] = _quantize(mat[start:stop], scale)[0]
+        del mat  # the float32 matrix is no longer needed; free it before mapping the int8 copy
+        packed = _map_int8(packed)
         return ids, packed[: len(ids)], norms, metas, scale
 
     def _load_all_vectors(
@@ -1626,6 +1658,9 @@ class SQLiteExactCollection(BaseCollection):
 
         ids: list[str] = []
         metas: list[dict] = []
+        # Rows with the same (wing, room, source_file) share one meta dict: a full load keeps
+        # ~700k of them alive, and nothing edits one in place (a patch replaces the list slot).
+        shared_metas: dict[tuple, dict] = {}
         buffer: Optional[np.ndarray] = None
         norm_buffer: Optional[np.ndarray] = None
         normed = 0
@@ -1646,13 +1681,18 @@ class SQLiteExactCollection(BaseCollection):
                     raise ValueError("all input arrays must have same shape")
                 buffer[n] = vec
                 ids.append(doc_id)
-                meta = {}
-                if wing is not None:
-                    meta["wing"] = decode_value(wing)
-                if room is not None:
-                    meta["room"] = decode_value(room)
-                if source_file is not None:
-                    meta["source_file"] = decode_value(source_file)
+                key = (wing, room, source_file)
+                meta = shared_metas.get(key) if only_ids is None else None
+                if meta is None:
+                    meta = {}
+                    if wing is not None:
+                        meta["wing"] = decode_value(wing)
+                    if room is not None:
+                        meta["room"] = decode_value(room)
+                    if source_file is not None:
+                        meta["source_file"] = decode_value(source_file)
+                    if only_ids is None:
+                        shared_metas[key] = meta
                 metas.append(meta)
             if buffer is not None and len(ids) > normed:
                 # Per chunk: a whole-matrix np.linalg.norm allocates a matrix-sized temporary.

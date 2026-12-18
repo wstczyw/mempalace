@@ -1475,6 +1475,34 @@ class MempalaceConfig:
         return self._resolve_str_setting("MEMPALACE_EMBEDDING_API_KEY", "embedding_api_key")
 
     @property
+    def embedding_api_identity(self):
+        """Palace embedder identity the ``openai-compat`` endpoint stands in for.
+
+        Set it to ``embeddinggemma`` when the endpoint serves the identical
+        EmbeddingGemma q8 ONNX model (same prefix, 384-dim truncation, L2
+        norm), so a palace built by the local embedder keeps its recorded
+        identity and needs no re-embedding. Resolved from env
+        ``MEMPALACE_EMBEDDING_API_IDENTITY`` first, then
+        ``embedding_api_identity``; ``None`` keeps the bare ``openai-compat``.
+        """
+        return self._resolve_str_setting(
+            "MEMPALACE_EMBEDDING_API_IDENTITY", "embedding_api_identity"
+        )
+
+    @property
+    def embedding_api_fallback(self):
+        """``local`` = embed on this machine when the endpoint is unreachable.
+
+        Only honoured together with ``embedding_api_identity`` naming the local
+        model, so fallback vectors stay in the palace's vector space. Env
+        ``MEMPALACE_EMBEDDING_API_FALLBACK`` first, then ``embedding_api_fallback``.
+        """
+        value = self._resolve_str_setting(
+            "MEMPALACE_EMBEDDING_API_FALLBACK", "embedding_api_fallback"
+        )
+        return value.strip().lower() if value else None
+
+    @property
     def topic_tunnel_min_count(self):
         """Minimum number of overlapping confirmed topics required to create
         a cross-wing tunnel between two wings.

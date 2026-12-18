@@ -799,6 +799,10 @@ class EmbeddinggemmaONNX:
 # ``embedding_api_model`` / ``embedding_api_key`` (each env-overridable).
 _EF_API_BATCH = 64
 _EF_API_TIMEOUT = 120
+# With a local fallback configured: how long one failed call keeps later calls off the endpoint,
+# and the per-request timeout (a fallback is pointless if each try waits two minutes).
+_EF_API_RETRY_AFTER = 30
+_EF_API_FALLBACK_TIMEOUT = 10
 
 
 def _warn_if_external_embedding(url: str) -> None:
@@ -846,10 +850,22 @@ class OpenAICompatEmbeddingFunction:
     stdlib ``urllib`` only, no new dependency.
     """
 
-    def __init__(self, base_url: str, model: str, api_key: Optional[str] = None):
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: Optional[str] = None,
+        fallback=None,
+        timeout: Optional[float] = None,
+    ):
         self._url = self._resolve_url(base_url)
         self._model = model
         self._api_key = api_key
+        # ``fallback`` returns a local embedding function with the same vector space; it is
+        # built only on the first failure, so a healthy endpoint never loads a local model.
+        self._fallback = fallback
+        self._timeout = timeout or _EF_API_TIMEOUT
+        self._down_until = 0.0
         _warn_if_external_embedding(base_url)
 
     @staticmethod
@@ -871,6 +887,24 @@ class OpenAICompatEmbeddingFunction:
         return self(input)
 
     def __call__(self, input):  # noqa: A002 — ChromaDB EF protocol uses `input`
+        if self._fallback is None:
+            return self._remote(input)
+        import time as _time
+
+        if _time.monotonic() < self._down_until:  # endpoint failed recently: skip the wait
+            return self._fallback()(input)
+        try:
+            return self._remote(input)
+        except EmbeddingAPIError as exc:
+            self._down_until = _time.monotonic() + _EF_API_RETRY_AFTER
+            logger.warning(
+                "Embedding endpoint unreachable (%s); embedding locally for %ds",
+                type(exc.__cause__ or exc).__name__,
+                _EF_API_RETRY_AFTER,
+            )
+            return self._fallback()(input)
+
+    def _remote(self, input):  # noqa: A002
         from mempalace.llm_client import LLMError, post_json
 
         # Some hosted (Cloudflare-fronted) endpoints 403 the default
@@ -887,7 +921,7 @@ class OpenAICompatEmbeddingFunction:
             # base64 doesn't hand back strings we'd mis-parse as vectors.
             payload = {"model": self._model, "input": batch, "encoding_format": "float"}
             try:
-                data = post_json(self._url, payload, headers, timeout=_EF_API_TIMEOUT)
+                data = post_json(self._url, payload, headers, timeout=self._timeout)
             except LLMError as e:
                 raise EmbeddingAPIError(
                     f"Embedding API request to {self._url} failed: {e}. Check that the "
@@ -1386,13 +1420,30 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
         # Include a fingerprint of the key (never the raw secret) so a token
         # rotation busts the cache in long-lived processes (e.g. MCP server).
         key_fp = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
-        cache_key = ("openai-compat", url, api_model, key_fp)
+        fallback = None
+        if getattr(cfg, "embedding_api_fallback", None) == "local":
+            if getattr(cfg, "embedding_api_identity", None) != "embeddinggemma":
+                raise ValueError(
+                    "embedding_api_fallback='local' needs embedding_api_identity='embeddinggemma': "
+                    "only then is the local model in the endpoint's vector space"
+                )
+
+            def fallback(device=device):
+                return get_embedding_function(device=device, model="embeddinggemma")
+
+        cache_key = ("openai-compat", url, api_model, key_fp, bool(fallback))
         cached = _EF_CACHE.get(cache_key)
         if cached is not None:
             return cached
         # Return the concrete function. Chroma accepts only ``__call__(self, input)``,
         # and callers distinguish backends by type. A proxy breaks both.
-        ef = OpenAICompatEmbeddingFunction(base_url=url, model=api_model, api_key=api_key)
+        ef = OpenAICompatEmbeddingFunction(
+            base_url=url,
+            model=api_model,
+            api_key=api_key,
+            fallback=fallback,
+            timeout=_EF_API_FALLBACK_TIMEOUT if fallback else None,
+        )
         _EF_CACHE[cache_key] = ef
         logger.info(
             "Embedding function initialized (openai-compat url=%s model=%s)", url, api_model
@@ -1491,6 +1542,11 @@ def current_model_name(model: Optional[str] = None) -> str:
         name = _resolve_embedding_model(model)
     if name == "embeddinggemma2":
         return get_embedding_function(model=name).identity
+    if name == "openai-compat":
+        # An endpoint serving the identical local model keeps the palace's recorded identity.
+        stands_in_for = MempalaceConfig().embedding_api_identity
+        if stands_in_for in ("minilm", "embeddinggemma"):
+            return stands_in_for
     return name
 
 
