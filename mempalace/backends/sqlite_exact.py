@@ -146,12 +146,44 @@ def _quantize(rows: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, bool]:
     return np.clip(q, -127, 127).astype(np.int8), fits
 
 
+# Optional Rust scan (separate wheel, `i8scan`): same arithmetic over the same borrowed buffers, so the cache
+# keeps patching rows in place. Absent or MEMPALACE_I8SCAN_THREADS=0 -> the numpy path below.
+_I8SCAN = False  # False = not tried yet, None = unavailable
+_I8SCAN_THREADS = 0
+
+
+def _i8scan():
+    """The ``i8scan`` module, or None. Imported on first use: at module import numpy is still the lazy proxy."""
+    global _I8SCAN, _I8SCAN_THREADS
+    if _I8SCAN is False:
+        try:
+            _I8SCAN_THREADS = int(os.environ.get("MEMPALACE_I8SCAN_THREADS", "2"))
+            if _I8SCAN_THREADS < 1:
+                raise ImportError
+            try:
+                from .. import i8scan  # bundled with the package
+            except ImportError:
+                import i8scan  # or installed next to it
+
+            _I8SCAN = i8scan
+        except Exception:
+            _I8SCAN = None
+    return _I8SCAN
+
+
 def _approx_cosine_distances(
     mat: np.ndarray, query: np.ndarray, norms: np.ndarray, scale: np.ndarray
 ) -> np.ndarray:
     """1 - cos against the int8 matrix, dequantized one block at a time."""
     q = np.asarray(query, dtype=np.float32)
     qs = q * scale
+    native = _i8scan()
+    if native is not None and mat.flags.c_contiguous and mat.dtype == np.int8:
+        out = np.empty(mat.shape[0], dtype=np.float32)
+        native.approx_cosine_distances(
+            mat, qs.astype(np.float32), norms, float(np.linalg.norm(q)), out, _I8SCAN_THREADS
+        )
+        return out
     dots = np.empty(mat.shape[0], dtype=np.float32)
     # Casting into one reused buffer is ~2.5x faster than a fresh astype() per block.
     buffer = np.empty((min(1024, mat.shape[0]), mat.shape[1]), dtype=np.float32)
