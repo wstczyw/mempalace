@@ -1626,6 +1626,9 @@ class SQLiteExactCollection(BaseCollection):
 
         ids: list[str] = []
         metas: list[dict] = []
+        # Rows with the same (wing, room, source_file) share one meta dict: a full load keeps
+        # ~700k of them alive, and nothing edits one in place (a patch replaces the list slot).
+        shared_metas: dict[tuple, dict] = {}
         buffer: Optional[np.ndarray] = None
         norm_buffer: Optional[np.ndarray] = None
         normed = 0
@@ -1646,13 +1649,18 @@ class SQLiteExactCollection(BaseCollection):
                     raise ValueError("all input arrays must have same shape")
                 buffer[n] = vec
                 ids.append(doc_id)
-                meta = {}
-                if wing is not None:
-                    meta["wing"] = decode_value(wing)
-                if room is not None:
-                    meta["room"] = decode_value(room)
-                if source_file is not None:
-                    meta["source_file"] = decode_value(source_file)
+                key = (wing, room, source_file)
+                meta = shared_metas.get(key) if only_ids is None else None
+                if meta is None:
+                    meta = {}
+                    if wing is not None:
+                        meta["wing"] = decode_value(wing)
+                    if room is not None:
+                        meta["room"] = decode_value(room)
+                    if source_file is not None:
+                        meta["source_file"] = decode_value(source_file)
+                    if only_ids is None:
+                        shared_metas[key] = meta
                 metas.append(meta)
             if buffer is not None and len(ids) > normed:
                 # Per chunk: a whole-matrix np.linalg.norm allocates a matrix-sized temporary.

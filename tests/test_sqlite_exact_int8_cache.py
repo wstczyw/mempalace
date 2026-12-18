@@ -105,3 +105,11 @@ def test_int8_cache_skips_rows_deleted_by_another_handle(tmp_path):
     assert "d9" not in reader.query(query_embeddings=[q.tolist()], n_results=10).ids[0]
     reader_backend.close()
     backend.close()
+
+
+def test_rows_with_the_same_locus_share_one_meta_dict(tmp_path):
+    backend, col = _open(tmp_path)
+    _fill(col)
+    col.query(query_embeddings=[[0.1] * DIM], n_results=1)
+    metas = next(iter(col._handle._vector_cache.values()))[3]
+    assert len({id(m) for m in metas}) == 3  # w0, w1, w2
