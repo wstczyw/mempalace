@@ -24,6 +24,10 @@ from ..config import (
     normalize_milvus_consistency_level,
 )
 from ..stored_text import decode_record, encode_filter, prepare_stored_write
+from ._markers import (
+    MILVUS_DB_FILENAME as DEFAULT_DB_FILENAME,
+    MILVUS_MARKER_FILENAME as _MARKER_FILENAME,
+)
 from ._remote_common import (
     RemoteMarkerMixin,
     as_vector_array,
@@ -52,8 +56,6 @@ from .base import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DB_FILENAME = "milvus.db"
-_MARKER_FILENAME = "milvus_backend.json"
 _MAX_QUERY_WINDOW = 16384
 FIELD_ID = "id"
 FIELD_DOCUMENT = "document"

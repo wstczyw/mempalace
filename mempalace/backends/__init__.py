@@ -38,9 +38,6 @@ from .base import (
     UnsupportedMaintenanceKindError,
 )
 from .chroma import ChromaBackend, ChromaCollection
-from .milvus import MilvusBackend, MilvusCollection
-from .pgvector import PgVectorBackend, PgVectorCollection
-from .qdrant import QdrantBackend, QdrantCollection
 from .registry import (
     available_backends,
     detect_backend_for_path,
@@ -52,10 +49,29 @@ from .registry import (
     resolve_backend_for_palace,
     unregister,
 )
-from .rust_exact import RustExactBackend, RustExactCollection
 from .sqlite_exact import SQLiteExactBackend, SQLiteExactCollection
 
-register("rust_exact", RustExactBackend)
+# These stay importable from the package, but their modules load on first access.
+_LAZY = {
+    "MilvusBackend": ".milvus",
+    "MilvusCollection": ".milvus",
+    "PgVectorBackend": ".pgvector",
+    "PgVectorCollection": ".pgvector",
+    "QdrantBackend": ".qdrant",
+    "QdrantCollection": ".qdrant",
+    "RustExactBackend": ".rust_exact",
+    "RustExactCollection": ".rust_exact",
+}
+
+
+def __getattr__(name):
+    module = _LAZY.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    return getattr(importlib.import_module(module, __name__), name)
+
 
 __all__ = [
     "BackendClosedError",

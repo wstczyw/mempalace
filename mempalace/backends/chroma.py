@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import os
-import pickle
 import shlex
 import sqlite3
 import struct
@@ -1763,6 +1762,8 @@ def _is_transient_hnsw_metadata_error(exc: BaseException) -> bool:
     """
     if isinstance(exc, (EOFError, OSError)):
         return True
+    import pickle  # only needed on this error path; keeps pickle out of every hub start
+
     return isinstance(exc, pickle.UnpicklingError) and (
         "truncated" in str(exc).lower() or "ran out of input" in str(exc).lower()
     )

@@ -26,6 +26,7 @@ from ..stored_text import decode_record, decode_value, encode_filter, prepare_st
 from ..timeutil import utc_now_iso as _utcnow
 from ..version import __version__
 from ._filters import matches_where, matches_where_document, validate_where
+from ._markers import QDRANT_MARKER_FILENAME as _MARKER_FILENAME
 from ._numpy import np
 from ._remote_common import (
     RemoteMarkerMixin,
@@ -56,7 +57,6 @@ from .base import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_URL = "http://localhost:6333"
-_MARKER_FILENAME = "qdrant_backend.json"
 _PAYLOAD_ID = "mempalace_id"
 _PAYLOAD_DOCUMENT = "document"
 _PAYLOAD_METADATA = "metadata"

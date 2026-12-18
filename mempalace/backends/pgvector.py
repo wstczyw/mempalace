@@ -49,6 +49,7 @@ from ..lexical import bm25_scores
 from ..stored_text import decode_record, decode_value, encode_filter, prepare_stored_write
 from ..timeutil import utc_now_iso as _utcnow
 from ._filters import matches_where, matches_where_document, validate_where
+from ._markers import PGVECTOR_MARKER_FILENAME as _MARKER_FILENAME
 from ._numpy import np
 from ._remote_common import (
     RemoteMarkerMixin,
@@ -95,7 +96,6 @@ class _ConnectionLost(Exception):
 
 
 _DEFAULT_DSN = "postgresql://localhost:5432/mempalace"
-_MARKER_FILENAME = "pgvector_backend.json"
 _MAX_IDENTIFIER = 63  # Postgres identifier byte limit.
 # Shared-namespace normalization (see _shared_namespace_slug): separators that
 # fold to "_", and the character set the result must then consist of.

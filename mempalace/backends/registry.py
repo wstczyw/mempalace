@@ -25,7 +25,9 @@ logger = logging.getLogger(__name__)
 
 _ENTRY_POINT_GROUP = "mempalace.backends"
 
-_registry: dict[str, Type[BaseBackend]] = {}
+# name -> backend class, or ("module", "Class") for a built-in that is imported on first use: a hub that
+# serves sqlite_exact has no reason to pay (~6 MB) for importing the milvus, qdrant and pgvector clients.
+_registry: dict[str, "Type[BaseBackend] | tuple[str, str]"] = {}
 _instances: dict[str, BaseBackend] = {}
 _explicit: set[str] = set()
 _discovered = False
@@ -98,8 +100,10 @@ def _discover_entry_points() -> None:
             logger.exception("entry-point discovery for %s failed", _ENTRY_POINT_GROUP)
             group = []
         for ep in group:
-            if ep.name in _explicit:
-                continue  # explicit registration wins
+            if ep.name in _explicit or ep.name in _registry:
+                # Explicit registration wins, and so does a built-in: ``setdefault`` below would drop
+                # this entry anyway, and loading it would import every lazily registered backend.
+                continue
             try:
                 cls = ep.load()
             except Exception:
@@ -116,6 +120,32 @@ def _discover_entry_points() -> None:
         _discovered = True
 
 
+def _resolve(name: str):
+    """The class registered under ``name``, importing a lazily registered built-in now."""
+    entry = _registry[name]
+    if isinstance(entry, tuple):
+        import importlib
+
+        entry = getattr(importlib.import_module(entry[0], __package__), entry[1])
+        _registry[name] = entry
+    return entry
+
+
+def _detect(name: str, path: str) -> bool:
+    """``cls.detect(path)``; a backend that is still lazy is detected from its artifact names alone."""
+    if isinstance(_registry[name], tuple):
+        import os
+
+        from ._markers import LAZY_BACKEND_ARTIFACTS
+
+        files, anywhere = LAZY_BACKEND_ARTIFACTS.get(name, ((), ()))
+        if name in LAZY_BACKEND_ARTIFACTS:
+            return any(os.path.isfile(os.path.join(path, f)) for f in files) or any(
+                os.path.exists(os.path.join(path, f)) for f in anywhere
+            )
+    return _resolve(name).detect(path)
+
+
 def available_backends() -> list[str]:
     """Return sorted list of all registered backend names."""
     _discover_entry_points()
@@ -126,7 +156,7 @@ def get_backend_class(name: str) -> Type[BaseBackend]:
     """Return the registered backend class for ``name``."""
     _discover_entry_points()
     try:
-        return _registry[name]
+        return _resolve(name)
     except KeyError as e:
         raise BackendUnavailableError(name, available_backends()) from e
 
@@ -142,10 +172,9 @@ def get_backend(name: str) -> BaseBackend:
         inst = _instances.get(name)
         if inst is not None:
             return inst
-        cls = _registry.get(name)
-        if cls is None:
+        if name not in _registry:
             raise BackendUnavailableError(name, sorted(_registry.keys()))
-        inst = cls()
+        inst = _resolve(name)()
         _instances[name] = inst
         return inst
 
@@ -160,9 +189,8 @@ def detect_backends_for_path(path: str) -> list[str]:
     _discover_entry_points()
     detected = []
     for name in sorted(_registry):
-        cls = _registry[name]
         try:
-            if cls.detect(path):
+            if _detect(name, path):
                 detected.append(name)
         except Exception:
             logger.exception("detect() raised on backend %r", name)
@@ -230,24 +258,17 @@ def resolve_backend_for_palace(
 
 
 def _register_builtins() -> None:
-    """Register chroma as the in-tree default."""
+    """Register the in-tree backends; only chroma and sqlite_exact are imported eagerly."""
     from .chroma import ChromaBackend
-    from .milvus import MilvusBackend
-    from .pgvector import PgVectorBackend
-    from .qdrant import QdrantBackend
     from .sqlite_exact import SQLiteExactBackend
 
     # Use setdefault semantics so a caller that pre-registered for tests wins.
-    if "chroma" not in _registry:
-        _registry["chroma"] = ChromaBackend
-    if "milvus" not in _registry:
-        _registry["milvus"] = MilvusBackend
-    if "qdrant" not in _registry:
-        _registry["qdrant"] = QdrantBackend
-    if "sqlite_exact" not in _registry:
-        _registry["sqlite_exact"] = SQLiteExactBackend
-    if "pgvector" not in _registry:
-        _registry["pgvector"] = PgVectorBackend
+    _registry.setdefault("chroma", ChromaBackend)
+    _registry.setdefault("sqlite_exact", SQLiteExactBackend)
+    _registry.setdefault("milvus", (".milvus", "MilvusBackend"))
+    _registry.setdefault("qdrant", (".qdrant", "QdrantBackend"))
+    _registry.setdefault("pgvector", (".pgvector", "PgVectorBackend"))
+    _registry.setdefault("rust_exact", (".rust_exact", "RustExactBackend"))
 
 
 _register_builtins()
