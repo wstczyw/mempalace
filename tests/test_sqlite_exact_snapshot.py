@@ -647,3 +647,51 @@ def test_a_live_cache_reloads_when_the_triggers_vanish_under_it(tmp_path, monkey
     hub.close()
     assert not any(i in ("d20", "d21") for ids, _, _ in got for i in ids)
     assert got == _full_scan_answers(palace, qs, monkeypatch)
+
+
+def test_a_read_only_open_does_not_install_triggers_but_hub_startup_does(tmp_path, monkeypatch):
+    """Searches open the palace read-only and cannot create the triggers; a writable hub installs them at startup."""
+    import json as _json
+    import sqlite3 as _sqlite3
+
+    rng = np.random.default_rng(18)
+    palace = tmp_path / "p"
+    backend, col = _open(palace, None, monkeypatch)  # a database that has never seen the triggers
+    _fill(col, rng, 120)
+    backend.close()
+
+    def objects():
+        c = _sqlite3.connect(str(palace / "sqlite_exact.sqlite3"))
+        try:
+            return {
+                r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE name LIKE 'mp_%'")
+            }
+        finally:
+            c.close()
+
+    monkeypatch.setenv(snap.SNAPSHOT_DIR_ENV, str(tmp_path / "snap"))
+    ro = SQLiteExactBackend()
+    ro.get_collection(str(palace), COLL, options={"read_only": True}).query(
+        query_embeddings=[_vec(rng)], n_results=1
+    )
+    ro.close()
+    assert (
+        objects() == set()
+    )  # read-only handle: no triggers, no snapshot (old behaviour, still correct)
+    assert not (tmp_path / "snap").exists()
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "config.json").write_text(
+        _json.dumps({"backend": "sqlite_exact", "palace_path": str(palace)})
+    )
+    monkeypatch.setenv("MEMPALACE_CONFIG_DIR", str(cfg))
+    from mempalace import mcp_server as server
+    from mempalace.config import MempalaceConfig
+
+    monkeypatch.setenv("MEMPALACE_BACKEND", "sqlite_exact")
+    monkeypatch.setattr(
+        server, "_config", MempalaceConfig(config_dir=str(cfg), palace_path=str(palace))
+    )
+    server._ensure_snapshot_triggers_at_start()
+    assert {"mp_snapshot_changes", "mp_snap1_ins", "mp_snap1_del", "mp_snap1_upd"} <= objects()

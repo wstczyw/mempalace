@@ -51,6 +51,10 @@ def _clean_env(monkeypatch):
 _NOT_SEARCH_SETTINGS = {
     # Server-side vector cache format; the float32 rerank keeps results exact.
     "MEMPALACE_SQLITE_EXACT_CACHE",
+    # Where the int8 matrix lives (heap or a mapped file) and where the restart snapshot is kept; both only
+    # change where the same bytes are stored, never what a search returns.
+    "MEMPALACE_SQLITE_EXACT_MMAP_DIR",
+    "MEMPALACE_SQLITE_EXACT_SNAPSHOT_DIR",
     # Where writes and hook work go.
     "MEMPALACE_CLI_WRITE_ROUTING",
     "MEMPALACE_HOOK_WRITE_ROUTING",
@@ -90,6 +94,7 @@ _SETTING_SOURCES = (
     "backends/pgvector.py",
     "backends/qdrant.py",
     "backends/sqlite_exact.py",
+    "backends/_sqlite_snapshot.py",
 )
 
 

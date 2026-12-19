@@ -128,5 +128,7 @@ def test_mmap_dir_keeps_the_int8_matrix_in_a_file_and_stays_exact(tmp_path, monk
     assert list((tmp_path / "maps").glob("mp_int8_*.bin"))
     # An own write patches the mapped matrix in place and is found.
     new = rng.normal(size=DIM).astype(np.float32)
-    col.add(ids=["new"], documents=["new doc"], metadatas=[{"wing": "w0"}], embeddings=[new.tolist()])
+    col.add(
+        ids=["new"], documents=["new doc"], metadatas=[{"wing": "w0"}], embeddings=[new.tolist()]
+    )
     assert col.query(query_embeddings=[new.tolist()], n_results=1).ids[0] == ["new"]
