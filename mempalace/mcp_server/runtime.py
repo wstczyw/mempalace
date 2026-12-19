@@ -278,6 +278,29 @@ def _acquire_writer_lease_for_http_startup() -> tuple[bool, str]:
             return False, reason
 
 
+def _ensure_snapshot_triggers_at_start() -> None:
+    """Install the snapshot change-log triggers through a WRITE connection before the first search.
+
+    Searches open the palace read-only, and a read-only connection cannot create the triggers, so without this a
+    hub that only searches (and only writes later) would run its first load, and every later one, without a log
+    and never write a snapshot. A writable hub already owns the writer lease here, so opening the write handle
+    is allowed; ``_connect`` installs the triggers when MEMPALACE_SQLITE_EXACT_SNAPSHOT_DIR is set.
+    """
+    try:
+        from ..backends import _sqlite_snapshot as _snap
+
+        if not _snap.snapshot_root():
+            return
+        name = _selected_backend_name()
+        if name not in ("sqlite_exact", "rust_exact") or not _backend_db_exists():
+            return
+        from ..backends import get_backend
+
+        get_backend(name)._connect(_config.palace_path, create=False, read_only=False)
+    except Exception:
+        logger.warning("sqlite_exact snapshot triggers not installed at startup", exc_info=True)
+
+
 def _run_http_loop() -> None:
     # In HTTP mode there is no JSON-RPC stdio channel. Keeping the import-time
     # stdout->stderr guard in place means any accidental print from a dependency
@@ -303,6 +326,8 @@ def _run_http_loop() -> None:
         # optional embedder/HNSW warmup. Operators and tests should see /healthz as
         # soon as the process is alive.
         _refresh_vector_disabled_flag()
+        if owns_writer_lease:
+            _ensure_snapshot_triggers_at_start()
         _start_idle_exit_watchdog()
         _start_write_stall_watchdog()
 
