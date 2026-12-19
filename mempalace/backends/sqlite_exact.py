@@ -774,6 +774,11 @@ class _SQLiteExactHandle:
         self._vector_stamp: Optional[tuple[int, Optional[int]]] = None
         # collection name -> the on-disk snapshot this handle journals its commits to (see _sqlite_snapshot).
         self._snapshots: dict[str, _snapshot.SnapshotState] = {}
+        # collection_id -> change-log position (mp_snapshot_changes.seq) the cached matrix is current to, and the
+        # trigger epoch it was read under. Set only while snapshot mode is on; a cache without a position is
+        # synced from the in-process journal alone, as before.
+        self._cache_seq: dict[int, int] = {}
+        self._log_epoch: Optional[str] = None
         # collection_id -> per-dimension max |value| the cached scale was derived from, and whether the cache's
         # scale is still exactly what a fresh full load of the current rows would compute. A patch that could
         # move a peak clears the flag (the live cache keeps its old scale, as before); a snapshot is only
@@ -787,6 +792,25 @@ class _SQLiteExactHandle:
         # Native accelerators share one versioned index per collection across
         # the short-lived wrappers created by application searches.
         self._native_cache: dict[str, tuple[tuple, Any]] = {}
+
+
+def _ensure_snapshot_triggers(handle) -> str:
+    """'ok' when the change-log triggers are in place and match, 'installed' when this call had to
+    (re)install them (a snapshot or live cache taken before cannot be trusted: new epoch), or
+    'unavailable' (read-only handle without them, or the install failed)."""
+    conn = handle.conn
+    try:
+        with handle.lock:
+            state = _snapshot.triggers_state(conn)
+            if state == "ok":
+                return "ok"
+            if handle.read_only:
+                return "unavailable"
+            _snapshot.install_triggers(conn)
+            return "installed"
+    except sqlite3.Error:
+        logger.warning("sqlite_exact snapshot triggers unavailable", exc_info=True)
+        return "unavailable"
 
 
 class SQLiteExactCollection(BaseCollection):
@@ -868,9 +892,6 @@ class SQLiteExactCollection(BaseCollection):
                     if generation is not None and self._backend is not None:
                         self._backend._journal_discard(self._handle.palace_path, generation)
                     raise
-                if generation is not None and self._handle._snapshots:
-                    for state in self._handle._snapshots.values():
-                        state.append(generation, self._collection_name, self._handle._write_touched)
                 if write:
                     self._handle._native_cache.clear()
             finally:
@@ -1506,13 +1527,17 @@ class SQLiteExactCollection(BaseCollection):
             if self._backend is not None:
                 self._backend._start_vector_warmer()
         state = self._handle._snapshots.get(self._collection_name)
-        if state is not None and state.needs_rebase():
-            # The journal grew long: fold it into a new base so a restart replays little.
-            generation = self._snapshot_generation(cur)
-            stamp = self._handle._vector_stamp
+        position = self._handle._cache_seq.get(collection_id)
+        if (
+            state is not None
+            and position is not None
+            and position - state.seq >= _snapshot.REBASE_ENTRIES
+        ):
+            # The log grew long: fold it into a new base so a restart replays little. The cache was synced at the
+            # top of this call; only save if nothing committed since.
             root = _snapshot.snapshot_root()
-            if root and stamp is not None and stamp[1] == generation:
-                cached = self._snapshot_save(cur, collection_id, cached, root, generation)
+            if root and self._vector_stamp(cur) == self._handle._vector_stamp:
+                cached = self._snapshot_save(cur, collection_id, cached, root, position)
                 self._handle._vector_cache[collection_id] = cached
         ids, mat, norms, metas, scale = cached
         if not where and not where_document:
@@ -1592,25 +1617,47 @@ class SQLiteExactCollection(BaseCollection):
         handle._vector_stamp = stamp
         if old is None or not handle._vector_cache:
             handle._vector_cache.clear()
+            handle._cache_seq.clear()
             return
+        log = None
+        if handle._cache_seq:
+            # Snapshot mode: the database logs every write; read the position BEFORE patching so nothing is missed.
+            log = self._log_position(cur)
+            if log is None or log[1] != handle._log_epoch:
+                handle._vector_cache.clear()  # triggers dropped/changed: writes may be unlogged
+                handle._cache_seq.clear()
+                return
         changed = None
         if stamp[1] is not None and old[1] is not None and stamp[1] > old[1]:
             changed = self._backend and self._backend._journal_since(
                 handle.palace_path, old[1], stamp[1]
             )
-        if changed is None or sum(len(ids) for _, ids in changed) > _VECTOR_DELTA_MAX:
+        if changed is not None and sum(len(ids) for _, ids in changed) > _VECTOR_DELTA_MAX:
+            changed = None
+        if changed is None and log is None:
             handle._vector_cache.clear()
             return
         for collection_id in list(handle._vector_cache):
             name = handle._vector_cache_names.get(collection_id)
-            ids = {i for coll, batch in changed if coll == name for i in batch}
             try:
-                patched = not ids or self._apply_vector_delta(cur, collection_id, ids)
+                if changed is not None:
+                    ids = {i for coll, batch in changed if coll == name for i in batch}
+                else:
+                    ids = _snapshot.changes_since(
+                        cur, handle._cache_seq.get(collection_id, log[0] + 1), log[0], collection_id
+                    )
+                patched = ids is not None and (
+                    not ids or self._apply_vector_delta(cur, collection_id, ids)
+                )
             except Exception:
                 logger.debug("sqlite_exact vector patch failed; reloading", exc_info=True)
                 patched = False
-            if not patched:
+            if patched:
+                if log is not None:
+                    handle._cache_seq[collection_id] = log[0]
+            else:
                 handle._vector_cache.pop(collection_id, None)
+                handle._cache_seq.pop(collection_id, None)
 
     def _apply_vector_delta(
         self, cur, collection_id: int, changed: set[str], strict_peak: bool = False
@@ -1674,12 +1721,19 @@ class SQLiteExactCollection(BaseCollection):
         self._handle._vector_cache[collection_id] = (ids, mat, norms, metas, scale)
         return True
 
-    def _snapshot_generation(self, cur) -> Optional[int]:
-        row = cur.execute(_WRITE_GENERATION_SQL, (_WRITE_GENERATION_KEY,)).fetchone()
-        return int(row[0]) if row else None
+    def _snapshot_triggers(self, handle) -> str:
+        return _ensure_snapshot_triggers(handle)
 
-    def _snapshot_load(self, cur, collection_id: int, expected: Optional[int], root: str):
-        """The cache entry from the on-disk snapshot, brought up to date through its journal, or None."""
+    def _log_position(self, cur) -> Optional[tuple[int, Optional[str]]]:
+        """(change-log counter, epoch) if the triggers are intact, else None."""
+        if _snapshot.triggers_state(self._handle.conn) != "ok":
+            return None
+        return _snapshot.current_seq(cur), _snapshot.read_epoch(cur)
+
+    def _snapshot_load(
+        self, cur, collection_id: int, expected: Optional[int], root: str, seq_now: int, epoch
+    ):
+        """The cache entry from the on-disk snapshot, brought up to date from the change log, or None."""
         handle = self._handle
 
         def install(entry):
@@ -1695,7 +1749,8 @@ class SQLiteExactCollection(BaseCollection):
             cur,
             collection_id,
             expected,
-            (_WRITE_GENERATION_SQL, (_WRITE_GENERATION_KEY,)),
+            seq_now,
+            epoch,
             lambda changed: self._apply_vector_delta(
                 cur, collection_id, set(changed), strict_peak=True
             ),
@@ -1712,43 +1767,41 @@ class SQLiteExactCollection(BaseCollection):
         if got is None:
             return None
         entry, state = got
-        old = handle._snapshots.pop(self._collection_name, None)
-        if old is not None:
-            old.close()
         handle._snapshots[self._collection_name] = state
         return entry
 
-    def _snapshot_save(
-        self, cur, collection_id: int, entry, root: str, generation_before: Optional[int]
-    ):
-        """Write ``entry`` as the new base snapshot and map it; returns the entry to use (same rows)."""
+    def _snapshot_save(self, cur, collection_id: int, entry, root: str, seq: int):
+        """Write ``entry`` as the new base snapshot (current to ``seq``) and map it; returns the entry to use."""
         try:
             peak = self._handle._cache_peak.get(collection_id)
             if peak is None or not self._handle._scale_exact.get(collection_id):
                 return entry  # the cache's scale is no longer what a fresh load would use: do not persist it
-            if generation_before is None or self._snapshot_generation(cur) != generation_before:
-                return entry  # someone committed while this was built: it may match no single generation
-            stats = _snapshot.db_stats(cur, collection_id)
-            if self._snapshot_generation(cur) != generation_before:
-                return entry
+            count = int(
+                cur.execute(
+                    "SELECT COUNT(*) FROM documents WHERE collection_id = ?", (collection_id,)
+                ).fetchone()[0]
+            )
             saved = _snapshot.save(
                 root,
                 self._handle.palace_path,
                 self._collection_name,
                 entry,
-                generation_before,
-                stats,
+                seq,
+                count,
                 peak,
+                self._handle._log_epoch,
             )
             if saved is None:
                 return entry
             state, header = saved
-            old = self._handle._snapshots.pop(self._collection_name, None)
-            if old is not None:
-                old.close()
             self._handle._snapshots[self._collection_name] = state
             ids, _mat, _norms, metas, scale = entry
             mat, norms = _snapshot.map_arrays(state.directory, header)
+            if not self._handle.read_only:
+                try:
+                    _snapshot.truncate_log(self._handle.conn, seq)
+                except sqlite3.Error:
+                    logger.debug("sqlite_exact change log not truncated", exc_info=True)
             return ids, mat, norms, metas, scale
         except Exception:
             logger.warning("sqlite_exact snapshot not written", exc_info=True)
@@ -1756,16 +1809,29 @@ class SQLiteExactCollection(BaseCollection):
 
     def _load_cache_entry(self, cur, collection_id: int, expected: Optional[int]):
         """Vector cache entry: from the snapshot when it is enabled and provably current, else a full load."""
+        handle = self._handle
         root = _snapshot.snapshot_root() if _int8_cache_enabled() else None
-        generation_before = None
+        seq_before = None
         if root:
-            entry = self._snapshot_load(cur, collection_id, expected, root)
-            if entry is not None:
-                return entry
-            generation_before = self._snapshot_generation(cur)
+            trig = self._snapshot_triggers(handle)
+            if trig != "unavailable":
+                position = self._log_position(cur)
+                if position is not None:
+                    seq_before, handle._log_epoch = position
+                    if trig == "ok":
+                        entry = self._snapshot_load(
+                            cur, collection_id, expected, root, seq_before, handle._log_epoch
+                        )
+                        if entry is not None:
+                            handle._cache_seq[collection_id] = seq_before
+                            return entry
         entry = self._load_cache_entry_full(cur, collection_id, expected)
-        if root and entry[4] is not None:
-            entry = self._snapshot_save(cur, collection_id, entry, root, generation_before)
+        if seq_before is not None:
+            # The load saw everything committed up to now; changes logged after seq_before are replayed on top
+            # (idempotent: a replay re-reads the row), so a commit during the load does no harm.
+            handle._cache_seq[collection_id] = seq_before
+            if entry[4] is not None:
+                entry = self._snapshot_save(cur, collection_id, entry, root, seq_before)
         return entry
 
     def _load_cache_entry_full(self, cur, collection_id: int, expected: Optional[int]):
@@ -2676,6 +2742,8 @@ class SQLiteExactBackend(BaseBackend):
                         row[1] for row in conn.execute("PRAGMA table_info(collections)")
                     }
                     handle.has_locus_columns = _documents_has_locus_columns(conn)
+                    if not read_only and _snapshot.snapshot_root():
+                        _ensure_snapshot_triggers(handle)
             except BaseException:
                 conn.close()
                 raise

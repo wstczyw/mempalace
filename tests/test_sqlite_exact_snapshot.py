@@ -53,11 +53,36 @@ def _fill(col, rng, n, start=0, wing="w"):
     )
 
 
+class _Answer:
+    """One query's answer; equal when ids and metadata match and distances agree to 2e-6.
+
+    A patched row's norm is computed on a different slice than in a full load, so its float32 distance can differ
+    in the last bit; that is far below anything that reorders results except exact ties.
+    """
+
+    def __init__(self, ids, distances, metas):
+        self.ids, self.distances, self.metas = ids, distances, metas
+
+    def __eq__(self, other):
+        return (
+            self.ids == other.ids
+            and self.metas == other.metas
+            and len(self.distances) == len(other.distances)
+            and all(abs(a - b) <= 2e-6 for a, b in zip(self.distances, other.distances))
+        )
+
+    def __iter__(self):
+        return iter((self.ids, self.distances, self.metas))
+
+    def __repr__(self):
+        return f"Answer({self.ids[:3]}.., {self.distances[:2]}..)"
+
+
 def _answers(col, queries, k=10):
     out = []
     for q in queries:
         res = col.query(query_embeddings=[q], n_results=k, include=["distances", "metadatas"])
-        out.append((res.ids[0], [round(d, 6) for d in res.distances[0]], res.metadatas[0]))
+        out.append(_Answer(res.ids[0], list(res.distances[0]), res.metadatas[0]))
     return out
 
 
@@ -257,9 +282,7 @@ def test_a_changed_byte_falls_back_to_a_full_scan(tmp_path, monkeypatch, victim)
     assert got == _full_scan_answers(tmp_path / "p", qs, monkeypatch)
 
 
-def test_a_snapshot_older_than_the_database_with_an_unjournaled_commit_is_rebuilt(
-    tmp_path, monkeypatch
-):
+def test_writes_by_a_process_that_does_not_know_about_snapshots_are_replayed(tmp_path, monkeypatch):
     rng = np.random.default_rng(6)
     root = tmp_path / "snap"
     palace = tmp_path / "p"
@@ -267,11 +290,41 @@ def test_a_snapshot_older_than_the_database_with_an_unjournaled_commit_is_rebuil
     _fill(col, rng, 300)
     col.query(query_embeddings=[_vec(rng)], n_results=1)
     backend.close()
-    # A commit by a process that keeps no snapshot journal (here: snapshots switched off).
+    # Snapshots switched off: this process never touches the snapshot, but the database triggers log its writes.
     backend, col = _open(palace, None, monkeypatch)
     col.delete(ids=["d1", "d2"])
     _fill(col, rng, 5, start=900)
+    col.update(ids=["d7"], metadatas=[{"wing": "moved", "room": "r2"}])
     backend.close()
+    calls = _count_full_loads(monkeypatch)
+    qs = _queries(rng)
+    backend, col = _open(palace, root, monkeypatch)
+    got = _answers(col, qs)
+    moved = col.query(query_embeddings=[_vec(rng)], n_results=300, where={"wing": "moved"})
+    backend.close()
+    assert calls == []
+    assert moved.ids[0] == ["d7"]
+    assert got == _full_scan_answers(palace, qs, monkeypatch)
+    assert not any(i in ("d1", "d2") for ids, _, _ in got for i in ids)
+
+
+def _raw(palace):
+    import sqlite3
+
+    return sqlite3.connect(str(palace / "sqlite_exact.sqlite3"))
+
+
+def _write_then_break(tmp_path, monkeypatch, breaker):
+    """Build a snapshot, let `breaker` damage the change log / triggers (with unlogged writes where relevant),
+    then check the next start falls back to the full scan and answers like it."""
+    rng = np.random.default_rng(14)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    backend.close()
+    breaker(palace, rng)
     calls = _count_full_loads(monkeypatch)
     qs = _queries(rng)
     backend, col = _open(palace, root, monkeypatch)
@@ -279,7 +332,99 @@ def test_a_snapshot_older_than_the_database_with_an_unjournaled_commit_is_rebuil
     backend.close()
     assert calls == [1]
     assert got == _full_scan_answers(palace, qs, monkeypatch)
-    assert not any(i in ("d1", "d2") for ids, _, _ in got for i in ids)
+    # and the rebuilt snapshot is good again
+    calls.clear()
+    backend, col = _open(palace, root, monkeypatch)
+    again = _answers(col, qs)
+    backend.close()
+    assert calls == [] and again == got
+
+
+def test_dropped_triggers_with_writes_in_the_gap_fall_back_and_rebuild(tmp_path, monkeypatch):
+    def breaker(palace, rng):
+        conn = _raw(palace)
+        for name in snap.TRIGGER_SQL:
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("DELETE FROM documents WHERE id IN ('d3', 'd4')")  # nobody logs this
+        conn.commit()
+        conn.close()
+
+    _write_then_break(tmp_path, monkeypatch, breaker)
+
+
+def test_a_cleared_change_log_falls_back(tmp_path, monkeypatch):
+    def breaker(palace, rng):
+        backend, col = _open(palace, tmp_path / "snap", monkeypatch)
+        _fill(col, rng, 4, start=700)
+        backend.close()
+        conn = _raw(palace)
+        conn.execute(f"DELETE FROM {snap.CHANGES_TABLE}")
+        conn.commit()
+        conn.close()
+
+    _write_then_break(tmp_path, monkeypatch, breaker)
+
+
+def test_a_skipped_sequence_number_falls_back(tmp_path, monkeypatch):
+    def breaker(palace, rng):
+        conn = _raw(palace)
+        conn.execute(
+            f"INSERT INTO {snap.CHANGES_TABLE}(seq, op, rid, collection_id, doc_id, cols) VALUES (999999, 'I', 1, 1, 'x', 'e')"
+        )
+        conn.commit()
+        conn.close()
+
+    _write_then_break(tmp_path, monkeypatch, breaker)
+
+
+def test_altered_trigger_sql_falls_back(tmp_path, monkeypatch):
+    def breaker(palace, rng):
+        conn = _raw(palace)
+        conn.execute(f"DROP TRIGGER {next(iter(snap.TRIGGER_SQL))}")
+        conn.execute(
+            "CREATE TRIGGER mp_snap1_ins AFTER INSERT ON documents BEGIN SELECT 1; END"
+        )  # same name, does nothing
+        conn.commit()
+        conn.close()
+
+    _write_then_break(tmp_path, monkeypatch, breaker)
+
+
+def test_triggers_only_write_the_side_table_and_old_code_paths_are_unaffected(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(15)
+    backend, col = _open(tmp_path / "p", tmp_path / "snap", monkeypatch)
+    _fill(col, rng, 100)
+    backend.close()
+    conn = _raw(tmp_path / "p")
+    before = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+    # a writer that knows nothing about the log: plain SQL, including a failing statement and a rollback
+    conn.execute("BEGIN")
+    conn.execute("DELETE FROM documents WHERE id = 'd5'")
+    conn.rollback()
+    assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == before
+    logged = conn.execute(f"SELECT COUNT(*) FROM {snap.CHANGES_TABLE}").fetchone()[0]
+    conn.execute("BEGIN")
+    conn.execute("UPDATE documents SET updated_at = 'x' WHERE id = 'd6'")  # not a logged column
+    conn.commit()
+    assert conn.execute(f"SELECT COUNT(*) FROM {snap.CHANGES_TABLE}").fetchone()[0] == logged
+    seq = conn.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = ?", (snap.CHANGES_TABLE,)
+    ).fetchone()[0]
+    conn.execute("UPDATE documents SET metadata_json = '{\"wing\": \"z\"}' WHERE id = 'd6'")
+    conn.commit()
+    assert (
+        conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?", (snap.CHANGES_TABLE,)
+        ).fetchone()[0]
+        == seq + 1
+    )
+    row = conn.execute(
+        f"SELECT op, doc_id, cols FROM {snap.CHANGES_TABLE} ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    assert row == ("U", "d6", "m")
+    conn.close()
 
 
 def test_a_database_rolled_back_below_the_snapshot_is_rebuilt(tmp_path, monkeypatch):
@@ -319,22 +464,15 @@ def test_a_database_rolled_back_below_the_snapshot_is_rebuilt(tmp_path, monkeypa
     assert got == _full_scan_answers(palace, qs, monkeypatch)
 
 
-def test_a_torn_journal_line_or_missing_header_is_refused(tmp_path, monkeypatch):
+def test_a_missing_header_is_refused(tmp_path, monkeypatch):
     rng = np.random.default_rng(8)
     root = tmp_path / "snap"
     palace = tmp_path / "p"
     backend, col = _open(palace, root, monkeypatch)
     _fill(col, rng, 300)
     col.query(query_embeddings=[_vec(rng)], n_results=1)
-    _fill(col, rng, 5, start=500)
     backend.close()
-    directory = _snapshot_dir(root)
-    journal = [f for f in os.listdir(directory) if f.startswith("journal-")][0]
-    path = os.path.join(directory, journal)
-    with open(path, "rb") as f:
-        data = f.read()
-    with open(path, "wb") as f:
-        f.write(data[: len(data) - 9])  # the last commit's line is torn: its generation is unknown
+    os.remove(os.path.join(_snapshot_dir(root), "header.json"))
     calls = _count_full_loads(monkeypatch)
     qs = _queries(rng)
     backend, col = _open(palace, root, monkeypatch)
@@ -342,11 +480,6 @@ def test_a_torn_journal_line_or_missing_header_is_refused(tmp_path, monkeypatch)
     backend.close()
     assert calls == [1]
     assert got == _full_scan_answers(palace, qs, monkeypatch)
-    os.remove(os.path.join(_snapshot_dir(root), "header.json"))
-    calls.clear()
-    backend, col = _open(palace, root, monkeypatch)
-    assert _answers(col, qs) == got
-    backend.close()
 
 
 def test_without_the_environment_variable_nothing_is_written(tmp_path, monkeypatch):
@@ -470,3 +603,47 @@ def test_a_new_base_does_not_leave_a_working_copy_behind(tmp_path, monkeypatch):
     dirs = [d for d in os.listdir(base) if d.startswith("snap-")]
     works = [f for d in dirs for f in os.listdir(os.path.join(base, d)) if f.startswith("work-")]
     assert len(dirs) <= 2 and len(works) <= 1
+
+
+def test_a_running_cache_follows_another_process_through_the_change_log(tmp_path, monkeypatch):
+    """Another connection (a daemon, a CLI) commits: the live cache patches from the log instead of reloading."""
+    rng = np.random.default_rng(16)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    hub, hub_col = _open(palace, root, monkeypatch)
+    _fill(hub_col, rng, 300)
+    hub_col.query(query_embeddings=[_vec(rng)], n_results=1)
+    calls = _count_full_loads(monkeypatch)
+    other, other_col = _open(palace, root, monkeypatch)  # a second connection = another writer
+    _fill(other_col, rng, 6, start=800)
+    other_col.delete(ids=["d10", "d11"])
+    other_col.update(ids=["d12"], embeddings=[_vec(rng)], metadatas=[{"wing": "elsewhere"}])
+    qs = _queries(rng)
+    got = _answers(hub_col, qs)
+    moved = hub_col.query(query_embeddings=[_vec(rng)], n_results=300, where={"wing": "elsewhere"})
+    assert calls == []  # no reload of the matrix
+    assert moved.ids[0] == ["d12"]
+    assert not any(i in ("d10", "d11") for ids, _, _ in got for i in ids)
+    other.close()
+    hub.close()
+    assert got == _full_scan_answers(palace, qs, monkeypatch)
+
+
+def test_a_live_cache_reloads_when_the_triggers_vanish_under_it(tmp_path, monkeypatch):
+    rng = np.random.default_rng(17)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    hub, hub_col = _open(palace, root, monkeypatch)
+    _fill(hub_col, rng, 300)
+    hub_col.query(query_embeddings=[_vec(rng)], n_results=1)
+    conn = _raw(palace)
+    for name in snap.TRIGGER_SQL:
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute("DELETE FROM documents WHERE id IN ('d20', 'd21')")  # unlogged
+    conn.commit()
+    conn.close()
+    qs = _queries(rng)
+    got = _answers(hub_col, qs)
+    hub.close()
+    assert not any(i in ("d20", "d21") for ids, _, _ in got for i in ids)
+    assert got == _full_scan_answers(palace, qs, monkeypatch)

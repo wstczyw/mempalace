@@ -14,19 +14,22 @@ cold). The snapshot is the loaded cache written as flat files that are mapped ba
     <root>/<palace key>/<collection>/<snap>/journal-<pid>.log   ids changed by commits after the snapshot
     <root>/<palace key>/<collection>/<snap>/header.json written LAST: generation, counts, scale, CRC32 of every file
 
+Changes made after the snapshot are known from the database itself: AFTER INSERT / UPDATE / DELETE triggers on
+``documents`` append (op, rowid, collection_id, doc_id) to ``mp_snapshot_changes`` inside the writer's own
+transaction, so every process and every code version that writes the file is recorded, and a rolled-back write
+leaves nothing. A snapshot header holds the ``seq`` it is current to.
+
 Correctness rules (a slow start is acceptable, a wrong answer is not):
 
-* The snapshot is used only if every file matches the CRC32 in its header and the header matches the database:
-  ``write_generation`` and the table's (count, max rowid, sum of rowids) when no commit followed it.
-* Commits after the snapshot are known only through the journal this process appends after each commit (the same
-  changed-id sets the in-memory cache already patches from). They are replayed with the cache's own patch routine,
-  which re-reads those rows from SQLite, so updates and deletes are handled by the rules the live cache uses.
-  The journal must cover every generation from the snapshot's up to the database's, with no unknown ("None") entry;
-  a gap (a commit by a process that keeps no journal, a kill between commit and journal write) means rebuild.
-* Anything else (generation lower than the snapshot's, a changed CRC, a different row count after replay,
-  an unreadable file) falls back to the full table scan, which then writes a fresh snapshot.
-* Files are written into a new directory, the header last, and ``CURRENT`` is switched with ``os.replace``; a kill
-  at any point leaves either the old snapshot or an incomplete directory nobody points at.
+* The snapshot is used only if every file matches the CRC32 in its header, the three triggers exist with exactly
+  the expected SQL, the change table's AUTOINCREMENT counter has not gone backwards, and every seq between the
+  snapshot's and the counter is present (a cleared table, a manual insert or delete, a counter reset all break that).
+* Changes after the snapshot are replayed through the live cache's own patch routine, which re-reads those rows
+  from SQLite by id (inserts, updates and deletes all end up as "what is the row now"); the row count must then
+  equal the table's. A write that could move the int8 scale (see ``_scale_exact``) is not replayed.
+* Anything else falls back to the full table scan, which then writes a fresh snapshot and truncates the log.
+* Files go into a new directory, the header last, and ``CURRENT`` is switched with ``os.replace``; a kill at any
+  point leaves the old snapshot or an incomplete directory nobody points at.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import json
 import logging
 import os
 import time
+import uuid
 import zlib
 from typing import Optional
 
@@ -44,14 +48,17 @@ from ._numpy import np
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_DIR_ENV = "MEMPALACE_SQLITE_EXACT_SNAPSHOT_DIR"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 # Below this a full load is already instant and a snapshot would only add moving parts.
 MIN_ROWS = 20000
 # Spare rows behind the matrix, so own writes append in place (same number as the heap cache uses).
 HEADROOM_ROWS = 8192
-# Fold the journal into a new base after this many committed writes or changed ids.
+# Fold the change log into a new base after this many logged changes.
 REBASE_ENTRIES = 5000
-REBASE_IDS = 50000
+# A log longer than this is not replayed at start (a full scan is cheaper than a huge patch).
+MAX_REPLAY = 200000
+# Changes older than the newest base by this many are deleted when a base is written.
+KEEP_MARGIN = 5000
 _CHUNK = 16 * 1024 * 1024
 
 
@@ -85,92 +92,160 @@ def _collection_dir(root: str, palace_path: str, collection: str) -> str:
     return os.path.join(root, key, safe)
 
 
-def db_stats(cur, collection_id: int) -> tuple[int, int, int]:
-    """(row count, max rowid, sum of rowids) of the collection, from the collection index alone."""
-    row = cur.execute(
-        "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(rowid), 0) FROM documents WHERE collection_id = ?",
-        (collection_id,),
+CHANGES_TABLE = "mp_snapshot_changes"
+_TRIGGER_PREFIX = "mp_snap1_"
+_CREATE_TABLE_SQL = (
+    f"CREATE TABLE IF NOT EXISTS {CHANGES_TABLE} ("
+    "seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, rid INTEGER, "
+    "collection_id INTEGER NOT NULL, doc_id TEXT NOT NULL, cols TEXT)"
+)
+_INSERT_PREFIX = f"INSERT INTO {CHANGES_TABLE}(op, rid, collection_id, doc_id, cols) "
+TRIGGER_SQL = {
+    _TRIGGER_PREFIX + "ins": (
+        f"CREATE TRIGGER {_TRIGGER_PREFIX}ins AFTER INSERT ON documents BEGIN "
+        + _INSERT_PREFIX
+        + "VALUES ('I', NEW.rowid, NEW.collection_id, NEW.id, 'emd'); END"
+    ),
+    _TRIGGER_PREFIX + "del": (
+        f"CREATE TRIGGER {_TRIGGER_PREFIX}del AFTER DELETE ON documents BEGIN "
+        + _INSERT_PREFIX
+        + "VALUES ('D', OLD.rowid, OLD.collection_id, OLD.id, 'emd'); END"
+    ),
+    _TRIGGER_PREFIX + "upd": (
+        f"CREATE TRIGGER {_TRIGGER_PREFIX}upd AFTER UPDATE ON documents WHEN "
+        "OLD.embedding IS NOT NEW.embedding OR OLD.metadata_json IS NOT NEW.metadata_json "
+        "OR OLD.document IS NOT NEW.document OR OLD.id IS NOT NEW.id "
+        "OR OLD.collection_id IS NOT NEW.collection_id BEGIN "
+        + _INSERT_PREFIX
+        + "SELECT 'D', OLD.rowid, OLD.collection_id, OLD.id, 'k' "
+        "WHERE OLD.id IS NOT NEW.id OR OLD.collection_id IS NOT NEW.collection_id; "
+        + _INSERT_PREFIX
+        + "VALUES ('U', NEW.rowid, NEW.collection_id, NEW.id, "
+        "(CASE WHEN OLD.embedding IS NOT NEW.embedding THEN 'e' ELSE '' END) || "
+        "(CASE WHEN OLD.metadata_json IS NOT NEW.metadata_json THEN 'm' ELSE '' END) || "
+        "(CASE WHEN OLD.document IS NOT NEW.document THEN 'd' ELSE '' END)); END"
+    ),
+}
+
+
+def triggers_state(conn) -> str:
+    """'ok' (all three present with exactly the expected SQL and the table exists), 'missing' or 'altered'."""
+    rows = {
+        name: sql
+        for name, sql in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
+            (_TRIGGER_PREFIX + "%",),
+        )
+    }
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (CHANGES_TABLE,)
     ).fetchone()
-    return int(row[0]), int(row[1]), int(row[2])
+    if not rows and not table:
+        return "missing"
+    if table is None or set(rows) != set(TRIGGER_SQL):
+        return "altered" if rows or table else "missing"
+    for name, expected in TRIGGER_SQL.items():
+        if " ".join((rows[name] or "").split()) != " ".join(expected.split()):
+            return "altered"
+    return "ok"
+
+
+EPOCH_KEY = "mp_snapshot_epoch"
+
+
+def read_epoch(cur) -> Optional[str]:
+    row = cur.execute("SELECT value FROM meta WHERE key = ?", (EPOCH_KEY,)).fetchone()
+    return row[0] if row else None
+
+
+def install_triggers(conn) -> str:
+    """Create (or repair) the change table and triggers in ONE transaction; idempotent. Returns the state before.
+
+    Additive only: a new table and three triggers that write that table. ``documents`` rows, indexes and the
+    existing code paths are untouched, so code that does not know about them keeps working.
+    """
+    before = triggers_state(conn)
+    if before == "ok":
+        return before
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for name in TRIGGER_SQL:
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        conn.execute(_CREATE_TABLE_SQL)
+        for sql in TRIGGER_SQL.values():
+            conn.execute(sql)
+        # Writes made while the triggers were absent or different are not in the log: a new epoch tells every
+        # snapshot (and every live cache) taken under the old one that it cannot be brought up to date from the log.
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (EPOCH_KEY, uuid.uuid4().hex),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return before
+
+
+def current_seq(cur) -> int:
+    """The change table's AUTOINCREMENT high-water mark (0 when nothing was ever logged)."""
+    row = cur.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (CHANGES_TABLE,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def changes_since(cur, base_seq: int, seq_now: int, collection_id: int):
+    """Ids changed in ``collection_id`` after ``base_seq`` up to ``seq_now``, or None if the log cannot be trusted.
+
+    The log is trusted only if the counter has not moved backwards and every seq in (base_seq, seq_now] is present.
+    """
+    if seq_now < base_seq:
+        return None  # counter reset, or the database is older than the snapshot
+    if seq_now == base_seq:
+        return set()
+    if seq_now - base_seq > MAX_REPLAY:
+        return None
+    present = cur.execute(
+        f"SELECT COUNT(*), MAX(seq) FROM {CHANGES_TABLE} WHERE seq > ? AND seq <= ?",
+        (base_seq, seq_now),
+    ).fetchone()
+    if int(present[0]) != seq_now - base_seq or int(present[1] or 0) != seq_now:
+        return None
+    ids: set[str] = set()
+    for (doc_id,) in cur.execute(
+        f"SELECT DISTINCT doc_id FROM {CHANGES_TABLE} WHERE seq > ? AND seq <= ? AND collection_id = ?",
+        (base_seq, seq_now, collection_id),
+    ):
+        ids.add(doc_id)
+    return ids
+
+
+def truncate_log(conn, base_seq: int) -> None:
+    """Drop log rows that every snapshot we would still use has absorbed (keeps KEEP_MARGIN extra)."""
+    upto = base_seq - KEEP_MARGIN
+    if upto <= 0:
+        return
+    conn.execute(f"DELETE FROM {CHANGES_TABLE} WHERE seq <= ?", (upto,))
+    conn.commit()
 
 
 class SnapshotState:
-    """The snapshot a handle is journaling to for one collection."""
+    """The snapshot a handle's cache for one collection is based on."""
 
-    def __init__(self, directory: str, generation: int):
+    def __init__(self, directory: str, seq: int):
         self.directory = directory
-        self.generation = generation  # generation of the base files
-        self.entries = 0
-        self.ids = 0
-        self._journal = None
-        self.broken = False
-
-    def append(self, generation: int, collection: str, ids) -> None:
-        """Record one committed write (``ids`` None = unknown). Never raises: a lost entry only costs a rebuild."""
-        if self.broken:
-            return
-        try:
-            if self._journal is None:
-                self._journal = open(
-                    os.path.join(self.directory, f"journal-{os.getpid()}.log"), "ab", buffering=0
-                )
-            body = json.dumps(
-                {"g": generation, "c": collection, "i": None if ids is None else sorted(ids)},
-                separators=(",", ":"),
-            )
-            raw = body.encode("utf-8")
-            self._journal.write(
-                raw + b"\t" + format(zlib.crc32(raw) & 0xFFFFFFFF, "08x").encode() + b"\n"
-            )
-            self.entries += 1
-            self.ids += 0 if ids is None else len(ids)
-        except Exception:
-            logger.debug("sqlite_exact snapshot journal append failed", exc_info=True)
-            self.broken = True
-
-    def needs_rebase(self) -> bool:
-        return self.broken or self.entries >= REBASE_ENTRIES or self.ids >= REBASE_IDS
-
-    def close(self) -> None:
-        if self._journal is not None:
-            try:
-                self._journal.close()
-            except Exception:
-                pass
-            self._journal = None
+        self.seq = seq  # change-log position of the base files
 
 
-def _read_journals(directory: str) -> Optional[dict[int, tuple[str, Optional[list]]]]:
-    """generation -> (collection, ids or None) from every journal file; None if any file has a bad line mid-file."""
-    entries: dict[int, tuple[str, Optional[list]]] = {}
-    for name in os.listdir(directory):
-        if not (name.startswith("journal-") and name.endswith(".log")):
-            continue
-        with open(os.path.join(directory, name), "rb") as f:
-            lines = f.read().split(b"\n")
-        for index, line in enumerate(lines):
-            if not line:
-                continue
-            raw, _, crc = line.rpartition(b"\t")
-            if not raw or format(zlib.crc32(raw) & 0xFFFFFFFF, "08x").encode() != crc:
-                if index == len(lines) - 1 or (index == len(lines) - 2 and not lines[-1]):
-                    break  # a torn last line (killed mid-write): its generation is simply missing
-                return None
-            rec = json.loads(raw)
-            entries[int(rec["g"])] = (rec["c"], rec["i"])
-    return entries
-
-
-def save(root, palace_path, collection, entry, generation, stats, peak):
-    """Write ``entry`` (ids, mat, norms, metas, scale) as a new snapshot; returns (state to journal to, header) or None."""
+def save(root, palace_path, collection, entry, seq, count, peak, epoch):
+    """Write ``entry`` (ids, mat, norms, metas, scale) as a new snapshot; returns (state, header) or None."""
     ids, mat, norms, metas, scale = entry
     n = len(ids)
-    if scale is None or n < MIN_ROWS or generation is None:
+    if scale is None or n < MIN_ROWS or seq is None:
         return None
     if any("\x00" in i for i in ids):
         return None
     base = _collection_dir(root, palace_path, collection)
-    name = f"snap-{generation}-{int(time.time() * 1000)}-{os.getpid()}"
+    name = f"snap-{seq}-{int(time.time() * 1000)}-{os.getpid()}"
     directory = os.path.join(base, name)
     os.makedirs(directory, exist_ok=True)
     dim = int(mat.shape[1])
@@ -226,10 +301,9 @@ def save(root, palace_path, collection, entry, generation, stats, peak):
         "dim": dim,
         "n": n,
         "total_rows": total,
-        "generation": int(generation),
-        "count": stats[0],
-        "max_rowid": stats[1],
-        "sum_rowid": stats[2],
+        "seq": int(seq),
+        "epoch": epoch,
+        "count": int(count),
         "scale": [float(x) for x in scale],
         "peak": [float(x) for x in peak],
         "files": files,
@@ -249,7 +323,7 @@ def save(root, palace_path, collection, entry, generation, stats, peak):
         os.fsync(f.fileno())
     os.replace(pointer, os.path.join(base, "CURRENT"))
     _prune(base, keep=name)
-    return SnapshotState(directory, int(generation)), header
+    return SnapshotState(directory, int(seq)), header
 
 
 def map_arrays(directory: str, header: dict):
@@ -294,6 +368,12 @@ def _prune(base: str, keep: str) -> None:
         remove_work_files(os.path.join(base, d))
 
 
+def _why(code: str):
+    """Log why a snapshot was not used (it then falls back to the full scan) and return None."""
+    logger.info("sqlite_exact snapshot not used: %s", code)
+    return None
+
+
 def try_load(
     root,
     palace_path,
@@ -301,12 +381,13 @@ def try_load(
     cur,
     collection_id,
     expected_dim,
-    generation_sql,
+    seq_now,
+    epoch,
     apply_delta,
     install,
     set_peak,
 ):
-    """Return (entry, state) from the snapshot, or None. ``apply_delta(changed_ids) -> bool`` patches the
+    """Return (entry, state) from the snapshot, or None (``seq_now`` = the change log's counter, read by the caller). ``apply_delta(changed_ids) -> bool`` patches the
     installed entry from SQLite; ``install(entry)`` makes it the handle's cache entry for the replay."""
     base = _collection_dir(root, palace_path, collection)
     try:
@@ -316,43 +397,27 @@ def try_load(
         with open(os.path.join(directory, "header.json"), encoding="utf-8") as f:
             header = json.load(f)
     except (OSError, ValueError):
-        return None
+        return _why("no snapshot or header")
     try:
         if header.get("version") != FORMAT_VERSION or header.get("collection") != collection:
-            return None
+            return _why("format or collection mismatch")
         n, dim, total = int(header["n"]), int(header["dim"]), int(header["total_rows"])
         if expected_dim is not None and dim != expected_dim:
-            return None
+            return _why("dimension mismatch")
         for fname, info in header["files"].items():
             if os.path.getsize(os.path.join(directory, fname)) != info["size"]:
-                return None
+                return _why("file size mismatch")
         if "peak" not in header:
-            return None
+            return _why("header without peak")
         set_peak(np.asarray(header["peak"], dtype=np.float32))
-        db_gen = cur.execute(*generation_sql).fetchone()
-        db_gen = int(db_gen[0]) if db_gen else None
-        snap_gen = int(header["generation"])
-        if db_gen is None or db_gen < snap_gen:
-            return None  # the database is older than the snapshot (restored or rolled back)
-        journal = None
-        if db_gen > snap_gen:
-            journal = _read_journals(directory)
-            if journal is None:
-                return None
-            changed: set[str] = set()
-            for g in range(snap_gen + 1, db_gen + 1):
-                rec = journal.get(g)
-                if rec is None or rec[1] is None:
-                    return None  # a commit nobody journaled, or one that did not say which rows
-                if rec[0] == collection:
-                    changed.update(rec[1])
-        stats = db_stats(cur, collection_id)
-        if db_gen == snap_gen and stats != (
-            header["count"],
-            header["max_rowid"],
-            header["sum_rowid"],
-        ):
-            return None
+        if epoch is None or header.get("epoch") != epoch:
+            return _why(
+                "trigger epoch changed"
+            )  # the log may have missed writes (triggers were absent or changed since the snapshot)
+        snap_seq = int(header["seq"])
+        changed = changes_since(cur, snap_seq, seq_now, collection_id)
+        if changed is None:
+            return _why("change log not trustworthy (gap, reset, too long)")
         mat_map = np.memmap(
             os.path.join(directory, "mat.i8"), dtype=np.int8, mode="r", shape=(total, dim)
         )
@@ -372,31 +437,35 @@ def try_load(
             or _crc_array(mat_map[:n]) != files["mat.i8"]["crc"]
             or _crc_array(norm_map[:n]) != files["norms.f32"]["crc"]
         ):
-            return None
+            return _why("checksum mismatch")
         ids = ids_raw.decode("utf-8").split("\x00") if n else []
         if len(ids) != n or combo.size != n:
-            return None
+            return _why("ids or metadata size mismatch")
         combo_dicts = json.loads(combos_raw)
         if n and int(combo.max()) >= len(combo_dicts):
-            return None
+            return _why("metadata index out of range")
         metas = [combo_dicts[c] for c in combo.tolist()]
         scale = np.asarray(header["scale"], dtype=np.float32)
         entry = (ids, mat_map[:n], norm_map[:n], metas, scale)
-        if db_gen > snap_gen and changed:
+        if changed:
             install(entry)
             if not apply_delta(changed):
-                return None
+                return _why("replay refused (int8 scale would move)")
             entry = install(None)  # the patched entry
-        count_now = stats[0] if db_gen == snap_gen else db_stats(cur, collection_id)[0]
-        # Rows without a usable vector are absent from the cache by design; their number must not have moved.
+        count_now = int(
+            cur.execute(
+                "SELECT COUNT(*) FROM documents WHERE collection_id = ?", (collection_id,)
+            ).fetchone()[0]
+        )
+        # Rows without a usable vector are absent from the cache by design; their number must not have moved
+        # once the replay is done (the header's count is the table's count when it was written).
         if count_now - len(entry[0]) != int(header["count"]) - n:
-            return None
+            return _why("row count differs after replay")
         remove_work_files(
             directory
         )  # left by a process that was killed; a live one's stays (still mapped)
-        state = SnapshotState(directory, snap_gen)
-        state.entries = 0 if journal is None else len(journal)
+        state = SnapshotState(directory, snap_seq)
         return entry, state
     except Exception:
         logger.warning("sqlite_exact snapshot unusable; doing a full load", exc_info=True)
-        return None
+        return _why("unreadable snapshot")
