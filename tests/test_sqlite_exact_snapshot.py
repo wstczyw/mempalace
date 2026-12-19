@@ -1,0 +1,406 @@
+"""The sqlite_exact vector-cache snapshot must never change an answer: slow start is fine, a wrong answer is not."""
+
+import os
+import random
+import shutil
+import subprocess
+import sys
+import textwrap
+
+import numpy as np
+import pytest
+
+from mempalace.backends import _sqlite_snapshot as snap
+from mempalace.backends.sqlite_exact import SQLiteExactBackend
+
+DIM = 24
+COLL = "mempalace_drawers"
+
+
+@pytest.fixture(autouse=True)
+def small_snapshots(monkeypatch):
+    monkeypatch.setattr(snap, "MIN_ROWS", 50)
+    monkeypatch.setattr(snap, "HEADROOM_ROWS", 64)
+
+
+def _open(palace, root=None, monkeypatch=None):
+    if root is not None:
+        monkeypatch.setenv(snap.SNAPSHOT_DIR_ENV, str(root))
+    else:
+        monkeypatch.delenv(snap.SNAPSHOT_DIR_ENV, raising=False)
+    backend = SQLiteExactBackend()
+    return backend, backend.get_collection(str(palace), COLL, create=True)
+
+
+def _vec(rng):
+    v = rng.normal(size=DIM).astype(np.float32)
+    return (v / np.linalg.norm(v)).tolist()
+
+
+def _fill(col, rng, n, start=0, wing="w"):
+    vectors = [_vec(rng) for _ in range(n)]
+    if start == 0:
+        # d0 is the anchor: it holds every dimension's largest |value|, so ordinary rows never move a peak.
+        vectors[0] = [3.0] * DIM
+    col.add(
+        ids=[f"d{start + i}" for i in range(n)],
+        documents=[f"doc {start + i}" for i in range(n)],
+        metadatas=[
+            {"wing": f"{wing}{(start + i) % 3}", "room": "r", "source_file": f"f{(start + i) % 7}"}
+            for i in range(n)
+        ],
+        embeddings=vectors,
+    )
+
+
+def _answers(col, queries, k=10):
+    out = []
+    for q in queries:
+        res = col.query(query_embeddings=[q], n_results=k, include=["distances", "metadatas"])
+        out.append((res.ids[0], [round(d, 6) for d in res.distances[0]], res.metadatas[0]))
+    return out
+
+
+def _full_scan_answers(palace, queries, monkeypatch):
+    backend, col = _open(palace, None, monkeypatch)
+    try:
+        return _answers(col, queries)
+    finally:
+        backend.close()
+
+
+def _count_full_loads(monkeypatch):
+    calls = []
+    original = SQLiteExactBackend  # noqa: F841
+    from mempalace.backends import sqlite_exact as module
+
+    real = module.SQLiteExactCollection._load_cache_entry_full
+
+    def counting(self, *a, **k):
+        calls.append(1)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(module.SQLiteExactCollection, "_load_cache_entry_full", counting)
+    return calls
+
+
+def _queries(rng, n=20):
+    return [_vec(rng) for _ in range(n)]
+
+
+def test_snapshot_round_trip_matches_a_full_scan_and_skips_the_scan(tmp_path, monkeypatch):
+    rng = np.random.default_rng(1)
+    root = tmp_path / "snap"
+    backend, col = _open(tmp_path / "p", root, monkeypatch)
+    _fill(col, rng, 400)
+    qs = _queries(rng)
+    first = _answers(col, qs)
+    backend.close()
+    calls = _count_full_loads(monkeypatch)
+    backend, col = _open(tmp_path / "p", root, monkeypatch)
+    again = _answers(col, qs)
+    backend.close()
+    assert calls == []  # served from the snapshot, no full table scan
+    assert again == first == _full_scan_answers(tmp_path / "p", qs, monkeypatch)
+
+
+def test_commits_after_the_snapshot_are_replayed_including_deletes_and_updates(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(2)
+    root = tmp_path / "snap"
+    backend, col = _open(tmp_path / "p", root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)  # load + base snapshot
+    _fill(col, rng, 40, start=300)
+    col.delete(ids=["d3", "d4", "d299"])
+    col.update(ids=["d10"], embeddings=[_vec(rng)])
+    col.upsert(
+        ids=["d11", "brand-new"],
+        documents=["u", "v"],
+        metadatas=[{"wing": "w0"}, {"wing": "w1"}],
+        embeddings=[_vec(rng), _vec(rng)],
+    )
+    backend.close()
+    calls = _count_full_loads(monkeypatch)
+    qs = _queries(rng)
+    backend, col = _open(tmp_path / "p", root, monkeypatch)
+    got = _answers(col, qs)
+    backend.close()
+    assert calls == []
+    assert not any(i in ("d3", "d4", "d299") for ids, _, _ in got for i in ids)
+    assert got == _full_scan_answers(tmp_path / "p", qs, monkeypatch)
+
+
+def test_random_sequences_with_kills_always_match_a_full_scan(tmp_path, monkeypatch):
+    rng = np.random.default_rng(3)
+    py = random.Random(3)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 200)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    next_id = 200
+    live = {f"d{i}" for i in range(200)}
+    backend.close()
+    for round_ in range(14):
+        backend, col = _open(palace, root, monkeypatch)
+        for _ in range(py.randint(1, 4)):
+            op = py.choice(["add", "delete", "update", "upsert"])
+            if op == "add":
+                n = py.randint(1, 30)
+                _fill(col, rng, n, start=next_id)
+                live |= {f"d{next_id + i}" for i in range(n)}
+                next_id += n
+            elif op == "delete" and len(live) > 60:
+                victims = py.sample(sorted(live - {"d0"}), py.randint(1, 20))
+                col.delete(ids=victims)
+                live -= set(victims)
+            elif op == "update":
+                targets = py.sample(sorted(live - {"d0"}), py.randint(1, 5))
+                col.update(ids=targets, embeddings=[_vec(rng) for _ in targets])
+            else:
+                targets = py.sample(sorted(live - {"d0"}), 2) + [f"u{round_}"]
+                col.upsert(
+                    ids=targets,
+                    documents=["u"] * 3,
+                    metadatas=[{"wing": "w0"}] * 3,
+                    embeddings=[_vec(rng) for _ in targets],
+                )
+                live |= set(targets)
+        qs = _queries(rng, 8)
+        got = _answers(col, qs)
+        # close() writes nothing to the snapshot: the journal is appended per commit, so a stop is the same as a kill.
+        # (An abandoned backend would leave its background warmer polling and counting loads in later tests.)
+        backend.close()
+        assert got == _full_scan_answers(palace, qs, monkeypatch), f"round {round_}"
+        assert not any(i not in live for ids, _, _ in got for i in ids)
+
+
+def test_a_killed_process_leaves_a_snapshot_the_next_start_can_use(tmp_path, monkeypatch):
+    rng = np.random.default_rng(4)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    backend.close()
+    repo = os.path.dirname(
+        os.path.dirname(
+            os.path.abspath(
+                snap.__file__.replace("mempalace\\backends", "").replace("mempalace/backends", "")
+            )
+        )
+    )
+    code = textwrap.dedent(
+        f"""
+        import os, sys
+        sys.path.insert(0, {repo!r})
+        import numpy as np
+        from mempalace.backends import _sqlite_snapshot as snap
+        snap.MIN_ROWS = 50
+        snap.HEADROOM_ROWS = 64
+        from mempalace.backends.sqlite_exact import SQLiteExactBackend
+        b = SQLiteExactBackend(); c = b.get_collection({str(palace)!r}, {COLL!r}, create=True)
+        c.query(query_embeddings=[[0.1] * {DIM}], n_results=1)
+        rng = np.random.default_rng(9)
+        v = rng.normal(size=(2, {DIM}))
+        v /= np.linalg.norm(v, axis=1, keepdims=True)
+        c.add(ids=["k1", "k2"], documents=["a", "b"], metadatas=[{{"wing": "w0"}}] * 2, embeddings=v.tolist())
+        c.delete(ids=["d5"])
+        os._exit(9)  # no close, no flush
+        """
+    )
+    env = dict(os.environ, **{snap.SNAPSHOT_DIR_ENV: str(root)})
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 9, done.stderr[-500:]
+    calls = _count_full_loads(monkeypatch)
+    qs = _queries(rng)
+    backend, col = _open(palace, root, monkeypatch)
+    got = _answers(col, qs)
+    backend.close()
+    assert calls == []
+    assert got == _full_scan_answers(palace, qs, monkeypatch)
+
+
+def _snapshot_dir(root):
+    found = []
+    for dirpath, _dirs, files in os.walk(root):
+        if "header.json" in files:
+            found.append(dirpath)
+    assert len(found) >= 1
+    return sorted(found, key=os.path.getmtime)[-1]
+
+
+@pytest.mark.parametrize("victim", ["mat.i8", "norms.f32", "ids.bin", "combo.u32", "combos.json"])
+def test_a_changed_byte_falls_back_to_a_full_scan(tmp_path, monkeypatch, victim):
+    rng = np.random.default_rng(5)
+    root = tmp_path / "snap"
+    backend, col = _open(tmp_path / "p", root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    backend.close()
+    path = os.path.join(_snapshot_dir(root), victim)
+    with open(path, "r+b") as f:
+        f.seek(7)
+        byte = f.read(1)
+        f.seek(7)
+        f.write(bytes([byte[0] ^ 0x01]))
+    calls = _count_full_loads(monkeypatch)
+    qs = _queries(rng)
+    backend, col = _open(tmp_path / "p", root, monkeypatch)
+    got = _answers(col, qs)
+    backend.close()
+    assert calls == [1]  # the damaged snapshot was refused
+    assert got == _full_scan_answers(tmp_path / "p", qs, monkeypatch)
+
+
+def test_a_snapshot_older_than_the_database_with_an_unjournaled_commit_is_rebuilt(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(6)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    backend.close()
+    # A commit by a process that keeps no snapshot journal (here: snapshots switched off).
+    backend, col = _open(palace, None, monkeypatch)
+    col.delete(ids=["d1", "d2"])
+    _fill(col, rng, 5, start=900)
+    backend.close()
+    calls = _count_full_loads(monkeypatch)
+    qs = _queries(rng)
+    backend, col = _open(palace, root, monkeypatch)
+    got = _answers(col, qs)
+    backend.close()
+    assert calls == [1]
+    assert got == _full_scan_answers(palace, qs, monkeypatch)
+    assert not any(i in ("d1", "d2") for ids, _, _ in got for i in ids)
+
+
+def test_a_database_rolled_back_below_the_snapshot_is_rebuilt(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        snap, "REBASE_ENTRIES", 1
+    )  # fold the journal into a new base at the next query
+    rng = np.random.default_rng(7)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 300)
+    backend.close()  # database at generation G1
+    older = tmp_path / "older.sqlite3"
+    shutil.copy(palace / "sqlite_exact.sqlite3", older)
+    backend, col = _open(palace, root, monkeypatch)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    _fill(col, rng, 30, start=300)
+    col.delete(ids=["d9"])
+    col.query(
+        query_embeddings=[_vec(rng)], n_results=1
+    )  # the base snapshot is now newer than `older`
+    backend.close()
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.remove(str(palace / "sqlite_exact.sqlite3") + suffix)
+        except OSError:
+            pass
+    shutil.copy(
+        older, palace / "sqlite_exact.sqlite3"
+    )  # the database goes back in time; the snapshot does not
+    calls = _count_full_loads(monkeypatch)
+    qs = _queries(rng)
+    backend, col = _open(palace, root, monkeypatch)
+    got = _answers(col, qs)
+    backend.close()
+    assert calls == [1]
+    assert got == _full_scan_answers(palace, qs, monkeypatch)
+
+
+def test_a_torn_journal_line_or_missing_header_is_refused(tmp_path, monkeypatch):
+    rng = np.random.default_rng(8)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    _fill(col, rng, 5, start=500)
+    backend.close()
+    directory = _snapshot_dir(root)
+    journal = [f for f in os.listdir(directory) if f.startswith("journal-")][0]
+    path = os.path.join(directory, journal)
+    with open(path, "rb") as f:
+        data = f.read()
+    with open(path, "wb") as f:
+        f.write(data[: len(data) - 9])  # the last commit's line is torn: its generation is unknown
+    calls = _count_full_loads(monkeypatch)
+    qs = _queries(rng)
+    backend, col = _open(palace, root, monkeypatch)
+    got = _answers(col, qs)
+    backend.close()
+    assert calls == [1]
+    assert got == _full_scan_answers(palace, qs, monkeypatch)
+    os.remove(os.path.join(_snapshot_dir(root), "header.json"))
+    calls.clear()
+    backend, col = _open(palace, root, monkeypatch)
+    assert _answers(col, qs) == got
+    backend.close()
+
+
+def test_without_the_environment_variable_nothing_is_written(tmp_path, monkeypatch):
+    rng = np.random.default_rng(9)
+    backend, col = _open(tmp_path / "p", None, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    backend.close()
+    assert not (tmp_path / "snap").exists()
+    assert "snap" not in os.listdir(tmp_path)
+
+
+def test_a_write_that_moves_a_dimension_peak_is_rebuilt_not_replayed(tmp_path, monkeypatch):
+    """The int8 scale comes from the peak of every row; a snapshot start must rank exactly like a full scan,
+    so a commit that could change that scale sends the next start to the full scan."""
+    rng = np.random.default_rng(10)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    for victim in ("new-larger-row", "delete-the-peak-holder"):
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(palace, ignore_errors=True)
+        backend, col = _open(palace, root, monkeypatch)
+        _fill(col, rng, 300)
+        col.query(query_embeddings=[_vec(rng)], n_results=1)
+        if victim == "new-larger-row":
+            col.add(
+                ids=["big"], documents=["b"], metadatas=[{"wing": "w0"}], embeddings=[[3.5] * DIM]
+            )
+        else:
+            col.delete(ids=["d0"])
+        backend.close()
+        calls = _count_full_loads(monkeypatch)
+        qs = _queries(rng)
+        backend, col = _open(palace, root, monkeypatch)
+        got = _answers(col, qs)
+        backend.close()
+        assert calls == [1], victim
+        assert got == _full_scan_answers(palace, qs, monkeypatch), victim
+
+
+def test_a_cache_whose_scale_went_stale_is_not_saved_as_a_new_base(tmp_path, monkeypatch):
+    monkeypatch.setattr(snap, "REBASE_ENTRIES", 1)
+    rng = np.random.default_rng(11)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    before = sorted(os.listdir(os.path.dirname(_snapshot_dir(root))))
+    col.add(
+        ids=["big"], documents=["b"], metadatas=[{"wing": "w0"}], embeddings=[[3.4] * DIM]
+    )  # moves a peak (fits the margin)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    assert (
+        sorted(os.listdir(os.path.dirname(_snapshot_dir(root)))) == before
+    )  # no new base from the stale-scale cache
+    backend.close()

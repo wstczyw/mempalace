@@ -30,6 +30,7 @@ from ..stored_text import (
     prepare_stored_write,
 )
 from ..timeutil import recency_floor, recency_key, utc_now_iso as _utcnow
+from . import _sqlite_snapshot as _snapshot
 from ._filters import matches_where, matches_where_document, validate_where
 from ._magic import has_sqlite_magic, read_header_fields
 from ._numpy import np
@@ -112,16 +113,29 @@ def _int8_cache_enabled() -> bool:
     return os.environ.get("MEMPALACE_SQLITE_EXACT_CACHE", "").strip().lower() != "fp32"
 
 
-def _int8_scale(mat: np.ndarray) -> np.ndarray:
-    """Per-dimension scale: 127 covers the largest |value| of each dimension plus a margin."""
+def _int8_peak(mat: np.ndarray) -> np.ndarray:
+    """Largest |value| of each dimension over every row."""
     peak = np.zeros(mat.shape[1], dtype=np.float32)
     for start in range(0, mat.shape[0], _LOAD_CHUNK_ROWS):
         chunk = np.abs(mat[start : start + _LOAD_CHUNK_ROWS])
         np.maximum(peak, np.nan_to_num(chunk.max(axis=0), posinf=0.0), out=peak)
+    return peak
+
+
+def _scale_from_peak(peak: np.ndarray) -> np.ndarray:
     # The margin lets rows patched in later fit without a reload (see _apply_vector_delta).
     scale = peak * np.float32(_INT8_MARGIN / 127)
     scale[~(scale > 0) | ~np.isfinite(scale)] = 1.0
     return scale
+
+
+def _int8_scale(mat: np.ndarray) -> np.ndarray:
+    """Per-dimension scale: 127 covers the largest |value| of each dimension plus a margin."""
+    return _scale_from_peak(_int8_peak(mat))
+
+
+# An int8 value this large may belong to the row that sets a dimension's peak (the peak maps to 127 / margin).
+_PEAK_HOLDER_Q = int(127 / _INT8_MARGIN) - 2
 
 
 def _quantize(rows: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, bool]:
@@ -732,6 +746,14 @@ class _SQLiteExactHandle:
             int, tuple[list[str], np.ndarray, np.ndarray, list[dict], Optional[np.ndarray]]
         ] = {}
         self._vector_stamp: Optional[tuple[int, Optional[int]]] = None
+        # collection name -> the on-disk snapshot this handle journals its commits to (see _sqlite_snapshot).
+        self._snapshots: dict[str, _snapshot.SnapshotState] = {}
+        # collection_id -> per-dimension max |value| the cached scale was derived from, and whether the cache's
+        # scale is still exactly what a fresh full load of the current rows would compute. A patch that could
+        # move a peak clears the flag (the live cache keeps its old scale, as before); a snapshot is only
+        # written or replayed while the flag holds, so a snapshot start ranks exactly like a full-scan start.
+        self._cache_peak: dict[int, np.ndarray] = {}
+        self._scale_exact: dict[int, bool] = {}
         # Ids named by the write in progress; None = the write did not say.
         self._write_touched: Optional[set[str]] = None
         # collection_id -> name, so the background warmer can rebuild each entry.
@@ -820,6 +842,9 @@ class SQLiteExactCollection(BaseCollection):
                     if generation is not None and self._backend is not None:
                         self._backend._journal_discard(self._handle.palace_path, generation)
                     raise
+                if generation is not None and self._handle._snapshots:
+                    for state in self._handle._snapshots.values():
+                        state.append(generation, self._collection_name, self._handle._write_touched)
                 if write:
                     self._handle._native_cache.clear()
             finally:
@@ -1454,6 +1479,15 @@ class SQLiteExactCollection(BaseCollection):
             self._handle._vector_cache_names[collection_id] = self._collection_name
             if self._backend is not None:
                 self._backend._start_vector_warmer()
+        state = self._handle._snapshots.get(self._collection_name)
+        if state is not None and state.needs_rebase():
+            # The journal grew long: fold it into a new base so a restart replays little.
+            generation = self._snapshot_generation(cur)
+            stamp = self._handle._vector_stamp
+            root = _snapshot.snapshot_root()
+            if root and stamp is not None and stamp[1] == generation:
+                cached = self._snapshot_save(cur, collection_id, cached, root, generation)
+                self._handle._vector_cache[collection_id] = cached
         ids, mat, norms, metas, scale = cached
         if not where and not where_document:
             return ids, mat, norms, scale
@@ -1552,7 +1586,7 @@ class SQLiteExactCollection(BaseCollection):
             if not patched:
                 handle._vector_cache.pop(collection_id, None)
 
-    def _apply_vector_delta(self, cur, collection_id: int, changed: set[str]) -> bool:
+    def _apply_vector_delta(self, cur, collection_id: int, changed: set[str], strict_peak: bool = False) -> bool:
         """Re-read ``changed`` rows and patch the cached matrix in place.
 
         False = drop the cache (full reload). The matrix is ~1 GB, so nothing
@@ -1566,11 +1600,21 @@ class SQLiteExactCollection(BaseCollection):
         )
         if mat.size and mat_new.size and mat.shape[1] != mat_new.shape[1]:
             return False
+        position = {doc_id: i for i, doc_id in enumerate(ids)}
+        peak = self._handle._cache_peak.get(collection_id)
+        if scale is not None and peak is not None and self._handle._scale_exact.get(collection_id):
+            moved = bool(mat_new.size and (np.abs(mat_new) > peak).any())
+            if not moved:
+                old_rows = [position[d] for d in changed if d in position]
+                moved = bool(old_rows and int(np.abs(mat[old_rows].astype(np.int16)).max()) >= _PEAK_HOLDER_Q)
+            if moved:
+                if strict_peak:
+                    return False  # a fresh load would derive a different scale: do the full load instead
+                self._handle._scale_exact[collection_id] = False
         if scale is not None:
             mat_new, fits = _quantize(mat_new, scale)
             if not fits:  # a clipped row would rank wrongly; reload with a new scale
                 return False
-        position = {doc_id: i for i, doc_id in enumerate(ids)}
         found = set(ids_new)
         # Gone rows (also rows whose vector no longer fits): the last row moves into the
         # hole, so nothing is copied; row order only breaks ties between equal scores.
@@ -1598,12 +1642,107 @@ class SQLiteExactCollection(BaseCollection):
         self._handle._vector_cache[collection_id] = (ids, mat, norms, metas, scale)
         return True
 
+    def _snapshot_generation(self, cur) -> Optional[int]:
+        row = cur.execute(_WRITE_GENERATION_SQL, (_WRITE_GENERATION_KEY,)).fetchone()
+        return int(row[0]) if row else None
+
+    def _snapshot_load(self, cur, collection_id: int, expected: Optional[int], root: str):
+        """The cache entry from the on-disk snapshot, brought up to date through its journal, or None."""
+        handle = self._handle
+
+        def install(entry):
+            if entry is not None:
+                handle._vector_cache[collection_id] = entry
+                return entry
+            return handle._vector_cache.pop(collection_id)
+
+        got = _snapshot.try_load(
+            root,
+            handle.palace_path,
+            self._collection_name,
+            cur,
+            collection_id,
+            expected,
+            (_WRITE_GENERATION_SQL, (_WRITE_GENERATION_KEY,)),
+            lambda changed: self._apply_vector_delta(cur, collection_id, set(changed), strict_peak=True),
+            install,
+            lambda peak: (
+                handle._cache_peak.__setitem__(collection_id, peak),
+                handle._scale_exact.__setitem__(collection_id, True),
+            ),
+        )
+        if got is None:
+            handle._scale_exact.pop(collection_id, None)
+            handle._cache_peak.pop(collection_id, None)
+        handle._vector_cache.pop(collection_id, None)  # the caller installs the entry
+        if got is None:
+            return None
+        entry, state = got
+        old = handle._snapshots.pop(self._collection_name, None)
+        if old is not None:
+            old.close()
+        handle._snapshots[self._collection_name] = state
+        return entry
+
+    def _snapshot_save(
+        self, cur, collection_id: int, entry, root: str, generation_before: Optional[int]
+    ):
+        """Write ``entry`` as the new base snapshot and map it; returns the entry to use (same rows)."""
+        try:
+            peak = self._handle._cache_peak.get(collection_id)
+            if peak is None or not self._handle._scale_exact.get(collection_id):
+                return entry  # the cache's scale is no longer what a fresh load would use: do not persist it
+            if generation_before is None or self._snapshot_generation(cur) != generation_before:
+                return entry  # someone committed while this was built: it may match no single generation
+            stats = _snapshot.db_stats(cur, collection_id)
+            if self._snapshot_generation(cur) != generation_before:
+                return entry
+            saved = _snapshot.save(
+                root,
+                self._handle.palace_path,
+                self._collection_name,
+                entry,
+                generation_before,
+                stats,
+                peak,
+            )
+            if saved is None:
+                return entry
+            state, header = saved
+            old = self._handle._snapshots.pop(self._collection_name, None)
+            if old is not None:
+                old.close()
+            self._handle._snapshots[self._collection_name] = state
+            ids, _mat, _norms, metas, scale = entry
+            mat, norms = _snapshot.map_arrays(state.directory, header)
+            return ids, mat, norms, metas, scale
+        except Exception:
+            logger.warning("sqlite_exact snapshot not written", exc_info=True)
+            return entry
+
     def _load_cache_entry(self, cur, collection_id: int, expected: Optional[int]):
+        """Vector cache entry: from the snapshot when it is enabled and provably current, else a full load."""
+        root = _snapshot.snapshot_root() if _int8_cache_enabled() else None
+        generation_before = None
+        if root:
+            entry = self._snapshot_load(cur, collection_id, expected, root)
+            if entry is not None:
+                return entry
+            generation_before = self._snapshot_generation(cur)
+        entry = self._load_cache_entry_full(cur, collection_id, expected)
+        if root and entry[4] is not None:
+            entry = self._snapshot_save(cur, collection_id, entry, root, generation_before)
+        return entry
+
+    def _load_cache_entry_full(self, cur, collection_id: int, expected: Optional[int]):
         """Full load for the vector cache: int8 + per-dimension scale unless fp32 is asked for."""
         ids, mat, norms, metas = self._load_all_vectors(cur, collection_id, expected)
         if not _int8_cache_enabled() or mat.size == 0:
             return ids, mat, norms, metas, None
-        scale = _int8_scale(mat)
+        peak = _int8_peak(mat)
+        scale = _scale_from_peak(peak)
+        self._handle._cache_peak[collection_id] = peak
+        self._handle._scale_exact[collection_id] = True
         # Same spare rows as the float32 load, so own-write patches append in place.
         packed = np.empty((len(ids) + _VECTOR_HEADROOM, mat.shape[1]), dtype=np.int8)
         for start in range(0, len(ids), _LOAD_CHUNK_ROWS):
