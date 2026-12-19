@@ -404,3 +404,69 @@ def test_a_cache_whose_scale_went_stale_is_not_saved_as_a_new_base(tmp_path, mon
         sorted(os.listdir(os.path.dirname(_snapshot_dir(root)))) == before
     )  # no new base from the stale-scale cache
     backend.close()
+
+
+def test_the_snapshot_is_mapped_read_only_and_the_first_write_moves_to_a_working_file(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(12)
+    root = tmp_path / "snap"
+    palace = tmp_path / "p"
+    backend, col = _open(palace, root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    backend.close()
+    snapshot_files = {
+        name: os.path.getsize(os.path.join(_snapshot_dir(root), name))
+        for name in os.listdir(_snapshot_dir(root))
+        if not name.startswith("journal")
+    }
+    backend, col = _open(palace, root, monkeypatch)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    mat = next(iter(col._handle._vector_cache.values()))[1]
+    assert not (
+        mat.base if isinstance(mat.base, np.ndarray) else mat
+    ).flags.writeable  # read-only map
+    assert not [f for f in os.listdir(_snapshot_dir(root)) if f.startswith("work-")]
+    _fill(col, rng, 5, start=900)  # first own write: patched through a working copy
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    mat = next(iter(col._handle._vector_cache.values()))[1]
+    assert (mat.base if isinstance(mat.base, np.ndarray) else mat).flags.writeable
+    works = [f for f in os.listdir(_snapshot_dir(root)) if f.startswith("work-")]
+    assert len(works) == 1
+    backend.close()
+    after = {
+        name: os.path.getsize(os.path.join(_snapshot_dir(root), name))
+        for name in os.listdir(_snapshot_dir(root))
+        if not name.startswith(("journal", "work-"))
+    }
+    assert after == snapshot_files  # the snapshot files were not touched (CRCs stay valid)
+    qs = _queries(rng)
+    calls = _count_full_loads(monkeypatch)
+    backend, col = _open(palace, root, monkeypatch)
+    got = _answers(col, qs)
+    backend.close()
+    assert calls == []  # still usable after the write
+    assert got == _full_scan_answers(palace, qs, monkeypatch)
+    # Replaying the journaled write made this process its own working copy. The previous one (same process here,
+    # so still mapped, which Windows will not delete) may linger; a fresh process removes it on load.
+    assert len([f for f in os.listdir(_snapshot_dir(root)) if f.startswith("work-")]) <= 2
+
+
+def test_a_new_base_does_not_leave_a_working_copy_behind(tmp_path, monkeypatch):
+    monkeypatch.setattr(snap, "REBASE_ENTRIES", 1)
+    rng = np.random.default_rng(13)
+    root = tmp_path / "snap"
+    backend, col = _open(tmp_path / "p", root, monkeypatch)
+    _fill(col, rng, 300)
+    col.query(query_embeddings=[_vec(rng)], n_results=1)
+    for i in range(4):
+        _fill(col, rng, 3, start=1000 + i * 10)
+        col.query(
+            query_embeddings=[_vec(rng)], n_results=1
+        )  # journal is long: fold into a new base
+    backend.close()
+    base = os.path.dirname(_snapshot_dir(root))
+    dirs = [d for d in os.listdir(base) if d.startswith("snap-")]
+    works = [f for d in dirs for f in os.listdir(os.path.join(base, d)) if f.startswith("work-")]
+    assert len(dirs) <= 2 and len(works) <= 1

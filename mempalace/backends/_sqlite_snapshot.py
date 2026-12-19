@@ -255,11 +255,24 @@ def save(root, palace_path, collection, entry, generation, stats, peak):
 def map_arrays(directory: str, header: dict):
     """(matrix, norms) of a snapshot just written, mapped copy-on-write and trimmed to its ``n`` rows."""
     n, dim, total = int(header["n"]), int(header["dim"]), int(header["total_rows"])
-    mat = np.memmap(os.path.join(directory, "mat.i8"), dtype=np.int8, mode="c", shape=(total, dim))
+    mat = np.memmap(os.path.join(directory, "mat.i8"), dtype=np.int8, mode="r", shape=(total, dim))
     norms = np.memmap(
-        os.path.join(directory, "norms.f32"), dtype=np.float32, mode="c", shape=(total,)
+        os.path.join(directory, "norms.f32"), dtype=np.float32, mode="r", shape=(total,)
     )
     return mat[:n], norms[:n]
+
+
+def remove_work_files(directory: str) -> None:
+    """Delete ``work-*.i8`` working copies in a snapshot directory (Windows refuses while one is still mapped)."""
+    try:
+        names = [n for n in os.listdir(directory) if n.startswith("work-") and n.endswith(".i8")]
+    except OSError:
+        return
+    for n in names:
+        try:
+            os.remove(os.path.join(directory, n))
+        except OSError:
+            pass
 
 
 def _prune(base: str, keep: str) -> None:
@@ -275,6 +288,10 @@ def _prune(base: str, keep: str) -> None:
         :-1
     ]:  # keep the newest superseded one as a fallback for a process still reading it
         shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+    for d in names[
+        -1:
+    ]:  # the one kept is a fallback for its snapshot files only; its working copy is dead weight
+        remove_work_files(os.path.join(base, d))
 
 
 def try_load(
@@ -337,10 +354,10 @@ def try_load(
         ):
             return None
         mat_map = np.memmap(
-            os.path.join(directory, "mat.i8"), dtype=np.int8, mode="c", shape=(total, dim)
+            os.path.join(directory, "mat.i8"), dtype=np.int8, mode="r", shape=(total, dim)
         )
         norm_map = np.memmap(
-            os.path.join(directory, "norms.f32"), dtype=np.float32, mode="c", shape=(total,)
+            os.path.join(directory, "norms.f32"), dtype=np.float32, mode="r", shape=(total,)
         )
         combo = np.fromfile(os.path.join(directory, "combo.u32"), dtype=np.uint32)
         with open(os.path.join(directory, "ids.bin"), "rb") as f:
@@ -374,6 +391,9 @@ def try_load(
         # Rows without a usable vector are absent from the cache by design; their number must not have moved.
         if count_now - len(entry[0]) != int(header["count"]) - n:
             return None
+        remove_work_files(
+            directory
+        )  # left by a process that was killed; a live one's stays (still mapped)
         state = SnapshotState(directory, snap_gen)
         state.entries = 0 if journal is None else len(journal)
         return entry, state

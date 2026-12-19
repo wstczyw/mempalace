@@ -183,6 +183,32 @@ def _bump_write_generation(executor) -> None:
     )
 
 
+def _writable(mat: np.ndarray, norms: np.ndarray):
+    """(mat, norms) that can be patched in place.
+
+    A snapshot is mapped read-only: a copy-on-write view would charge its whole size (~265 MB) to the process's
+    private bytes. The first patch moves the matrix to a working file next to it (``work-<pid>-*.i8``, mapped
+    read/write, so its pages are shared file cache and not committed memory); the snapshot files themselves are
+    never written, so their CRCs stay valid. Working files are removed when the snapshot directory is pruned,
+    when a snapshot loads successfully (leftovers of a killed process), and before the next one is made.
+    """
+    base = mat.base if isinstance(mat.base, np.ndarray) else mat
+    if base.flags.writeable:
+        return mat, norms
+    n = mat.shape[0]
+    directory = os.path.dirname(getattr(base, "filename", None) or "") or None
+    if directory is None:
+        return np.array(mat), np.array(norms)
+    _snapshot.remove_work_files(directory)
+    path = os.path.join(directory, f"work-{os.getpid()}-{time.time_ns()}.i8")
+    work = np.memmap(path, dtype=np.int8, mode="w+", shape=base.shape)
+    for start in range(0, base.shape[0], 1 << 16):
+        work[start : start + (1 << 16)] = base[start : start + (1 << 16)]
+    nbase = norms.base if isinstance(norms.base, np.ndarray) else norms
+    norm_heap = np.array(nbase)
+    return work[:n], norm_heap[: norms.shape[0]]
+
+
 def _grow_rows(mat: np.ndarray, norms: np.ndarray, extra: int, dim: int):
     """Return (mat, norms) with ``extra`` more rows; copies only without headroom."""
     n = mat.shape[0]
@@ -1586,7 +1612,9 @@ class SQLiteExactCollection(BaseCollection):
             if not patched:
                 handle._vector_cache.pop(collection_id, None)
 
-    def _apply_vector_delta(self, cur, collection_id: int, changed: set[str], strict_peak: bool = False) -> bool:
+    def _apply_vector_delta(
+        self, cur, collection_id: int, changed: set[str], strict_peak: bool = False
+    ) -> bool:
         """Re-read ``changed`` rows and patch the cached matrix in place.
 
         False = drop the cache (full reload). The matrix is ~1 GB, so nothing
@@ -1594,6 +1622,8 @@ class SQLiteExactCollection(BaseCollection):
         Callers hold the handle lock, so no search is reading the arrays.
         """
         ids, mat, norms, metas, scale = self._handle._vector_cache[collection_id]
+        if scale is not None:
+            mat, norms = _writable(mat, norms)
         expected = self._collection_dimension(cur, collection_id)
         ids_new, mat_new, norms_new, metas_new = self._load_all_vectors(
             cur, collection_id, expected, only_ids=sorted(changed)
@@ -1606,7 +1636,9 @@ class SQLiteExactCollection(BaseCollection):
             moved = bool(mat_new.size and (np.abs(mat_new) > peak).any())
             if not moved:
                 old_rows = [position[d] for d in changed if d in position]
-                moved = bool(old_rows and int(np.abs(mat[old_rows].astype(np.int16)).max()) >= _PEAK_HOLDER_Q)
+                moved = bool(
+                    old_rows and int(np.abs(mat[old_rows].astype(np.int16)).max()) >= _PEAK_HOLDER_Q
+                )
             if moved:
                 if strict_peak:
                     return False  # a fresh load would derive a different scale: do the full load instead
@@ -1664,7 +1696,9 @@ class SQLiteExactCollection(BaseCollection):
             collection_id,
             expected,
             (_WRITE_GENERATION_SQL, (_WRITE_GENERATION_KEY,)),
-            lambda changed: self._apply_vector_delta(cur, collection_id, set(changed), strict_peak=True),
+            lambda changed: self._apply_vector_delta(
+                cur, collection_id, set(changed), strict_peak=True
+            ),
             install,
             lambda peak: (
                 handle._cache_peak.__setitem__(collection_id, peak),
